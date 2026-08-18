@@ -1,11 +1,12 @@
 from minqlx_plugin_test import (setup_plugin, setup_cvars, setup_game_in_progress,
                                 connected_players, fake_player, unstub, setup_game_in_warmup,
-                                assert_player_was_put_on, assert_plugin_sent_to_console,
+                                assert_player_was_put_on, assert_plugin_sent_to_console, assert_cvar_was_set_to,
+                                mocked_channel, assert_channel_was_replied,
                                 assert_plugin_center_printed)
 
 import unittest
 
-from mockito import verify, any_
+from mockito import verify, any_, spy2, when2
 from mockito.matchers import any as any_matcher, arg_that
 from minqlx import Plugin
 
@@ -60,6 +61,42 @@ class TestTeamplay(unittest.TestCase):
         verify(Plugin, times=times).kick(player, any_matcher(str))
 
     # --------------------------------------------------------------- tests
+
+    def test_autokick_command_toggles_only_the_kicking(self):
+        # setup_plugin spies minqlx.set_cvar but not Plugin.set_cvar, which is
+        # what the assertion checks.
+        spy2(Plugin.set_cvar)
+        when2(Plugin.set_cvar, any_, any_).thenReturn(None)
+        channel = mocked_channel()
+        admin = fake_player(HUMAN + 1, "admin", "red")
+
+        self.plugin.cmd_autokick(admin, ["autokick", "off"], channel)
+        assert_cvar_was_set_to("qlx_teamplay_kick", "0")
+
+        self.plugin.cmd_autokick(admin, ["autokick", "on"], channel)
+        assert_cvar_was_set_to("qlx_teamplay_kick", "1")
+
+    def test_autokick_says_what_changed_so_players_can_see_it(self):
+        spy2(Plugin.set_cvar)
+        when2(Plugin.set_cvar, any_, any_).thenReturn(None)
+        channel = mocked_channel()
+        admin = fake_player(HUMAN + 1, "admin", "red")
+
+        self.plugin.cmd_autokick(admin, ["autokick", "off"], channel)
+
+        # Broadcast, not a private reply: everyone watching should know the
+        # rules just changed.
+        assert_plugin_sent_to_console(
+            "^3Auto kick is OFF^7: spectators are still warned, but nobody will be kicked.")
+
+    def test_autokick_with_no_argument_reports_the_current_state(self):
+        channel = mocked_channel()
+        admin = fake_player(HUMAN + 1, "admin", "red")
+
+        self.plugin.cmd_autokick(admin, ["autokick"], channel)
+
+        assert_channel_was_replied(channel, arg_that(
+            lambda m: isinstance(m, str) and "Auto kick is on" in m))
 
     def test_even_teams_are_left_alone(self):
         red = [fake_player(HUMAN + 1, "r1", "red"), fake_player(HUMAN + 2, "r2", "red")]

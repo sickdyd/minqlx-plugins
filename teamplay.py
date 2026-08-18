@@ -75,7 +75,8 @@
 #                                        silently ignored)
 # - set qlx_teamplay_settle "5"          imbalance younger than this: no warn/kick
 # - set qlx_teamplay_connect_grace "60"  freshly connected specs are not warned
-# - set qlx_teamplay_kick "1"            "0" warns but never kicks
+# - set qlx_teamplay_kick "1"            "0" warns but never kicks; toggle it
+#                                        live with !autokick on|off (admin)
 # - set qlx_teamplay_balance "1"         skill balancing on/off
 # - set qlx_teamplay_score_gap "3"       mid-match: only balance once one team
 #                                        is more than this many rounds ahead
@@ -133,6 +134,10 @@ class teamplay(minqlx.Plugin):
         # round: "fair", "unfair", "uneven" or "balancing"
         self.balance_state = None
 
+        # Admin toggle, because ALIEN has no rcon: without this the only way
+        # to stop the kicking there is a restart, which drops everybody.
+        self.add_command(("autokick", "teamplaykick"), self.cmd_autokick, 3, usage="[on|off]")
+
         self.add_hook("game_countdown", self.handle_game_countdown)
         self.add_hook("round_countdown", self.handle_round_countdown)
         self.add_hook("round_start", self.handle_round_start)
@@ -142,6 +147,32 @@ class teamplay(minqlx.Plugin):
         self.add_hook("player_disconnect", self.handle_player_disconnect)
         self.add_hook("game_end", self.handle_game_end)
         self.add_hook("map", self.handle_map)
+
+    # --------------------------------------------------------------- commands
+
+    def cmd_autokick(self, player, msg, channel):
+        """Turn the kicking on or off without touching anything else.
+
+        Warnings, autospec and skill balancing carry on either way; with it off
+        the server says who it would have kicked instead of removing them.
+        """
+        if len(msg) < 2:
+            state = "on" if self.get_cvar("qlx_teamplay_kick", bool) else "off"
+            channel.reply("^3Auto kick is {}^7. Use ^5!autokick on^7 or ^5!autokick off^7."
+                          .format(state))
+            return
+
+        wanted = msg[1].lower()
+        if wanted in ("on", "1", "yes", "true"):
+            self.set_cvar("qlx_teamplay_kick", "1")
+            self.msg("^3Auto kick is ON^7: idle spectators will be kicked when the "
+                     "teams need players.")
+        elif wanted in ("off", "0", "no", "false"):
+            self.set_cvar("qlx_teamplay_kick", "0")
+            self.msg("^3Auto kick is OFF^7: spectators are still warned, but nobody "
+                     "will be kicked.")
+        else:
+            return minqlx.RET_USAGE
 
     # ------------------------------------------------------------------ hooks
 
