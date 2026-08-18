@@ -87,7 +87,8 @@ class TestTeamplay(unittest.TestCase):
         # Broadcast, not a private reply: everyone watching should know the
         # rules just changed.
         assert_plugin_sent_to_console(
-            "^3Auto kick is OFF^7: spectators are still warned, but nobody will be kicked.")
+            "^3Auto kick is OFF^7: spectators are left alone entirely. Teams are still "
+            "evened out and balanced.")
 
     def test_autokick_with_no_argument_reports_the_current_state(self):
         channel = mocked_channel()
@@ -545,9 +546,26 @@ class TestTeamplay(unittest.TestCase):
         verify(Plugin).msg(arg_that(
             lambda m: isinstance(m, str) and "newcomer" in m and "just connected" in m))
 
-    def test_dry_run_keeps_the_flag_so_it_does_not_loop(self):
-        # With kicking off the player stays. Dropping the flag would re-warn and
-        # re-announce them every couple of rounds for as long as they watch.
+    def test_kicking_off_silences_the_warnings_as_well(self):
+        # An empty threat is worse than saying nothing: with kicking off there
+        # is nothing behind "join or be kicked".
+        setup_cvars({"qlx_teamplay_kick": "0"})
+        spectator = fake_player(HUMAN + 5, "watcher", "spectator")
+        latest = fake_player(HUMAN + 6, "r3", "red")
+        self.setup_roster([fake_player(HUMAN + 1, "r1", "red"), fake_player(HUMAN + 2, "r2", "red"), latest],
+                          [fake_player(HUMAN + 3, "b1", "blue"), fake_player(HUMAN + 4, "b2", "blue")],
+                          [spectator])
+        self.plugin.connect_times[latest.steam_id] = time()
+
+        self.plugin.review_spectators()
+
+        self.assertEqual({}, self.plugin.warned)
+        verify(Plugin, times=0).msg(arg_that(
+            lambda m: isinstance(m, str) and "kicked" in m))
+        # The autospec still happens and is still announced.
+        assert_plugin_sent_to_console("^3r3^7 will be specced")
+
+    def test_kicking_off_says_nothing_at_the_moment_it_would_have_kicked(self):
         setup_cvars({"qlx_teamplay_kick": "0"})
         spectator = fake_player(HUMAN + 5, "watcher", "spectator")
         self.setup_roster([fake_player(HUMAN + 1, "r1", "red"), fake_player(HUMAN + 2, "r2", "red"),
@@ -559,7 +577,23 @@ class TestTeamplay(unittest.TestCase):
         self.plugin.even_and_balance(balance=False, kick=True)
 
         self.assert_kicked(spectator, times=0)
-        self.assertIn(spectator.steam_id, self.plugin.warned)
+        verify(Plugin, times=0).msg(arg_that(
+            lambda m: isinstance(m, str) and "would be kicked" in m))
+
+    def test_turning_kicking_off_drops_flags_so_it_cannot_bite_on_return(self):
+        # Otherwise re-enabling would kick somebody on the strength of a
+        # warning issued long before.
+        setup_cvars({"qlx_teamplay_kick": "0"})
+        spectator = fake_player(HUMAN + 5, "watcher", "spectator")
+        self.setup_roster([fake_player(HUMAN + 1, "r1", "red"), fake_player(HUMAN + 2, "r2", "red"),
+                           fake_player(HUMAN + 6, "r3", "red")],
+                          [fake_player(HUMAN + 3, "b1", "blue"), fake_player(HUMAN + 4, "b2", "blue")],
+                          [spectator])
+        self.warn_in_earlier_round(spectator)
+
+        self.plugin.review_spectators()
+
+        self.assertEqual({}, self.plugin.warned)
 
     def test_a_real_kick_clears_the_flag(self):
         spectator = fake_player(HUMAN + 5, "watcher", "spectator")

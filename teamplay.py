@@ -75,8 +75,11 @@
 #                                        silently ignored)
 # - set qlx_teamplay_settle "5"          imbalance younger than this: no warn/kick
 # - set qlx_teamplay_connect_grace "60"  freshly connected specs are not warned
-# - set qlx_teamplay_kick "1"            "0" warns but never kicks; toggle it
-#                                        live with !autokick on|off (admin)
+# - set qlx_teamplay_kick "1"            "0" leaves spectators alone entirely:
+#                                        no warnings, no kicks, nothing said
+#                                        about them. Teams are still evened
+#                                        out and balanced. Toggle it live
+#                                        with !autokick on|off (admin)
 # - set qlx_teamplay_balance "1"         skill balancing on/off
 # - set qlx_teamplay_score_gap "3"       mid-match: only balance once one team
 #                                        is more than this many rounds ahead
@@ -169,8 +172,8 @@ class teamplay(minqlx.Plugin):
                      "teams need players.")
         elif wanted in ("off", "0", "no", "false"):
             self.set_cvar("qlx_teamplay_kick", "0")
-            self.msg("^3Auto kick is OFF^7: spectators are still warned, but nobody "
-                     "will be kicked.")
+            self.msg("^3Auto kick is OFF^7: spectators are left alone entirely. Teams "
+                     "are still evened out and balanced.")
         else:
             return minqlx.RET_USAGE
 
@@ -359,6 +362,16 @@ class teamplay(minqlx.Plugin):
             self.announce_round_actions(plan, [])
             return
 
+        if not self.kicking_enabled():
+            # With kicking off there is nothing behind a warning, so asking
+            # people to join "or else" would be an empty threat. The autospec
+            # still happens and is still announced; the spectators are simply
+            # left alone. Flags are dropped so that turning it back on does not
+            # kick somebody on the strength of a warning from an hour ago.
+            self.announce_round_actions(plan, [])
+            self.warned.clear()
+            return
+
         eligible = self.actionable_spectators(spectators)
 
         # Two different groups, and a round can hold both at once: people
@@ -488,6 +501,10 @@ class teamplay(minqlx.Plugin):
     def names(self, players):
         return "^7, ^3".join(p.clean_name for p in players)
 
+    def kicking_enabled(self):
+        """Whether the kicking, and everything said in service of it, is on."""
+        return self.get_cvar("qlx_teamplay_kick", bool)
+
     def kick_is_due(self, steam_id):
         """True for someone flagged in an EARLIER round than this one.
 
@@ -585,19 +602,15 @@ class teamplay(minqlx.Plugin):
         return max(team, key=self.find_time)
 
     def kick_warned(self, spectators):
+        if not self.kicking_enabled():
+            return
+
         for player in spectators:
             sid = getattr(player, "steam_id", 0)
             if not sid or self.is_benched_this_round(sid):
                 continue
 
             if not self.kick_is_due(sid):
-                continue
-
-            if not self.get_cvar("qlx_teamplay_kick", bool):
-                # Dry run: keep the flag, otherwise they would be re-warned and
-                # re-announced every couple of rounds forever.
-                self.msg("^3{}^7 would be kicked: spectating AFK while the teams needed "
-                         "players (kicking is off).".format(player.clean_name))
                 continue
 
             self.warned.pop(sid, None)
