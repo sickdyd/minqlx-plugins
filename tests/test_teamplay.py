@@ -771,15 +771,38 @@ class TestTeamplay(unittest.TestCase):
         self.assertTrue(agrees)
         self.assertIsNone(why_not)
 
-    def test_a_lopsided_first_round_actually_arms_the_balance(self):
+    def test_a_lopsided_first_round_is_balanced_now_not_promised(self):
+        # Nobody is in a round yet, so there is nothing to defer for. Deferring
+        # would push the swap into round 1's countdown and announce it as
+        # happening "next round" before the first round had even begun.
         self.setup_roster([fake_player(HUMAN + 1, "r1", "red"), fake_player(HUMAN + 2, "r2", "red")],
                           [fake_player(HUMAN + 3, "b1", "blue"), fake_player(HUMAN + 4, "b2", "blue")])
+        applied = []
+        self.plugin.balance_by_rating = lambda: applied.append(True)
         self.plugin.rating_gap_verdict = lambda: "fixable"
         self.plugin.rating_text = lambda: ""
         self.score_setup(red_score=0, blue_score=0, red_rating=1800, blue_rating=1300)
 
         self.plugin.report_fairness()
 
+        self.assertEqual(1, len(applied))
+        self.assertFalse(self.plugin.balance_pending)
+        assert_plugin_sent_to_console("^3Unfair teams^7: balancing before the first round.")
+
+    def test_mid_match_still_defers_to_the_next_countdown(self):
+        # Once rounds are being played the swap must wait, so nobody is moved
+        # mid round.
+        self.setup_roster([fake_player(HUMAN + 1, "r1", "red"), fake_player(HUMAN + 2, "r2", "red")],
+                          [fake_player(HUMAN + 3, "b1", "blue"), fake_player(HUMAN + 4, "b2", "blue")])
+        applied = []
+        self.plugin.balance_by_rating = lambda: applied.append(True)
+        self.plugin.rating_gap_verdict = lambda: "fixable"
+        self.plugin.rating_text = lambda: ""
+        self.score_setup(red_score=6, blue_score=1, red_rating=1800, blue_rating=1300)
+
+        self.plugin.report_fairness()
+
+        self.assertEqual([], applied)
         self.assertTrue(self.plugin.balance_pending)
 
     def test_a_close_game_says_it_is_close(self):

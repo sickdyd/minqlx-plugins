@@ -695,6 +695,12 @@ class teamplay(minqlx.Plugin):
     def rating_gap_worth_fixing(self):
         return self.rating_gap_verdict() == "fixable"
 
+    def nothing_played(self):
+        """True before either team has won a round."""
+        if not self.game:
+            return False
+        return (self.game.red_score + self.game.blue_score) == 0
+
     def scoreline_verdict(self):
         """(should we balance, why not) based on what the game itself shows.
 
@@ -716,7 +722,7 @@ class teamplay(minqlx.Plugin):
         blue_score = self.game.blue_score
         score = "{}-{}".format(red_score, blue_score)
 
-        if red_score + blue_score == 0:
+        if self.nothing_played():
             # Nothing has been played, so there is no scoreline to contradict
             # the ratings, and this is the cheapest moment to balance: nobody
             # has invested in a result yet. autospec and mybalance draw the
@@ -811,6 +817,16 @@ class teamplay(minqlx.Plugin):
                         "^3Teams look uneven on paper^7", detail,
                         "but {}, leaving it alone.".format(why_not)))
                 return
+            if self.nothing_played():
+                # Match start: nobody is in a round, so there is nothing to
+                # defer for. Deferring would push the swap into round 1's
+                # countdown and, worse, announce it as happening "next round"
+                # when the first round has not even begun.
+                self.say_balance_state("balancing", self.with_detail(
+                    "^3Unfair teams^7", detail, "balancing before the first round."))
+                self.balance_by_rating()
+                return
+
             self.balance_pending = True
             self.say_balance_state("unfair", self.with_detail(
                 "^3Unfair teams noticed^7", detail,
