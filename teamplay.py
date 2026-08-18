@@ -716,6 +716,13 @@ class teamplay(minqlx.Plugin):
         blue_score = self.game.blue_score
         score = "{}-{}".format(red_score, blue_score)
 
+        if red_score + blue_score == 0:
+            # Nothing has been played, so there is no scoreline to contradict
+            # the ratings, and this is the cheapest moment to balance: nobody
+            # has invested in a result yet. autospec and mybalance draw the
+            # same line with "if red_score + blue_score >= 1".
+            return True, None
+
         if abs(red_score - blue_score) <= gap_needed:
             return False, "the game is close ({})".format(score)
 

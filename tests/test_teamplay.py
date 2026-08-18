@@ -761,6 +761,27 @@ class TestTeamplay(unittest.TestCase):
         self.score_setup(red_score=1, blue_score=6, red_rating=1800, blue_rating=1300)
         self.assertFalse(self.plugin.scoreline_agrees())
 
+    def test_the_first_round_is_balanced_before_anyone_has_scored(self):
+        # Regression: at 0-0 the score gap is 0, which read as "the game is
+        # close" and blocked the balance, so the opening round -- the cheapest
+        # and most valuable moment to fix the teams -- was never balanced.
+        self.score_setup(red_score=0, blue_score=0, red_rating=1800, blue_rating=1300)
+        agrees, why_not = self.plugin.scoreline_verdict()
+
+        self.assertTrue(agrees)
+        self.assertIsNone(why_not)
+
+    def test_a_lopsided_first_round_actually_arms_the_balance(self):
+        self.setup_roster([fake_player(HUMAN + 1, "r1", "red"), fake_player(HUMAN + 2, "r2", "red")],
+                          [fake_player(HUMAN + 3, "b1", "blue"), fake_player(HUMAN + 4, "b2", "blue")])
+        self.plugin.rating_gap_verdict = lambda: "fixable"
+        self.plugin.rating_text = lambda: ""
+        self.score_setup(red_score=0, blue_score=0, red_rating=1800, blue_rating=1300)
+
+        self.plugin.report_fairness()
+
+        self.assertTrue(self.plugin.balance_pending)
+
     def test_a_close_game_says_it_is_close(self):
         self.setup_roster([fake_player(HUMAN + 1, "r1", "red"), fake_player(HUMAN + 2, "r2", "red")],
                           [fake_player(HUMAN + 3, "b1", "blue"), fake_player(HUMAN + 4, "b2", "blue")])
