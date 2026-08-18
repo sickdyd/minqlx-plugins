@@ -9,11 +9,13 @@ sys.path.append(PATH + "/minqlx-plugin-tests/src/unittest/python")
 
 from .test_balance import TestBalance
 from .test_teamplay import TestTeamplay
+from .test_thanks import TestThanks
 
 def suite():
     r = unittest.TestSuite()
     r.addTest(TestBalance())
     r.addTest(TestTeamplay())
+    r.addTest(TestThanks())
     return r
 
 
