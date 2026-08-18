@@ -64,11 +64,11 @@ class thanks(minqlx.Plugin):
         self.greet(player)
 
     def greet(self, player):
-        """Say it to everyone, and put it in front of him as well.
+        """Say it in chat, where everyone including him can read it.
 
-        The chat line is the point -- it is a joke at his expense and the room
-        has to see it. The centre print is so the target cannot miss his own
-        ribbing while his screen is still filling in.
+        The delay before this is what makes sure he sees it: sent the instant
+        he loads, it arrives while his client is still settling and scrolls
+        past the one person it is aimed at.
         """
         try:
             player.update()
@@ -76,7 +76,6 @@ class thanks(minqlx.Plugin):
             return  # left again during the delay
 
         self.say_thanks()
-        player.center_print(self.get_cvar("qlx_thanks_message"))
 
     def handle_team_switch(self, player, old, new):
         # The dispatcher hands us None for clients it cannot resolve yet.

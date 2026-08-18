@@ -1,7 +1,6 @@
 from minqlx_plugin_test import (setup_plugin, setup_cvars, setup_game_in_progress,
                                 connected_players, fake_player, unstub,
-                                assert_plugin_sent_to_console,
-                                assert_player_received_center_print)
+                                assert_plugin_sent_to_console)
 
 import unittest
 
@@ -40,16 +39,6 @@ class TestThanks(unittest.TestCase):
         self.plugin.greet(tanc)
 
         assert_plugin_sent_to_console(MESSAGE)
-
-    def test_he_gets_it_on_his_own_screen_too(self):
-        # ...and the target should not miss his own ribbing while the map is
-        # still finishing loading.
-        tanc = fake_player(TANC, "tanc")
-        connected_players(tanc)
-
-        self.plugin.greet(tanc)
-
-        assert_player_received_center_print(tanc, MESSAGE)
 
     def test_says_nothing_if_he_leaves_during_the_delay(self):
         gone = fake_player(TANC, "tanc")
