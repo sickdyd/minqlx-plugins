@@ -12,7 +12,12 @@
 
 import minqlx
 
-VERSION = "v1.0"
+VERSION = "v1.1"
+
+# Wait this long after they load before saying it. A message sent the instant
+# player_loaded fires arrives while the client is still settling, and the one
+# person it is aimed at is the one most likely to miss it.
+GREETING_DELAY = 3.0
 
 
 class thanks(minqlx.Plugin):
@@ -52,7 +57,26 @@ class thanks(minqlx.Plugin):
         # still loading the map, so the one person the message is for would be
         # the one person who never sees it.
         if self.is_honoured(player):
-            self.say_thanks()
+            self.greet_after_delay(player)
+
+    @minqlx.delay(GREETING_DELAY)
+    def greet_after_delay(self, player):
+        self.greet(player)
+
+    def greet(self, player):
+        """Say it to everyone, and put it in front of him as well.
+
+        The chat line is the point -- it is a joke at his expense and the room
+        has to see it. The centre print is so the target cannot miss his own
+        ribbing while his screen is still filling in.
+        """
+        try:
+            player.update()
+        except Exception:
+            return  # left again during the delay
+
+        self.say_thanks()
+        player.center_print(self.get_cvar("qlx_thanks_message"))
 
     def handle_team_switch(self, player, old, new):
         # The dispatcher hands us None for clients it cannot resolve yet.
