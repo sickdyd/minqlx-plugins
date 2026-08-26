@@ -214,7 +214,67 @@ class TestTeamplay(unittest.TestCase):
 
         assert_player_was_put_on(latest, "spectator")
         assert_plugin_sent_to_console(
-            "^6Uneven teams^7: latest connected last and was moved to spectator")
+            "^6Uneven teams^7: latest was moved to spectator (connected last)")
+
+    def test_the_lowest_scorer_is_benched_once_the_game_is_being_played(self):
+        # Sitting the newest arrival down only reads as fair while nobody has
+        # scored. Once the game is being played, the person to sit out is the
+        # one contributing least, even if they have been here the longest.
+        idle = fake_player(HUMAN + 2, "idle", "red", score=1)
+        self.setup_roster([fake_player(HUMAN + 1, "r1", "red", score=40), idle,
+                           fake_player(HUMAN + 6, "r3", "red", score=25)],
+                          [fake_player(HUMAN + 3, "b1", "blue", score=30),
+                           fake_player(HUMAN + 4, "b2", "blue", score=20)])
+        # Longest-serving player on the server, so connect time would spare them.
+        self.plugin.connect_times[idle.steam_id] = time() - 7200
+
+        self.plugin.even_and_balance(balance=False)
+
+        assert_player_was_put_on(idle, "spectator")
+        assert_plugin_sent_to_console(
+            "^6Uneven teams^7: idle was moved to spectator (lowest score)")
+
+    def test_someone_scoring_well_is_not_benched_for_arriving_last(self):
+        # The inverse of the rule above, and the case people complain about:
+        # joining late and immediately carrying should not get you specced.
+        carry = fake_player(HUMAN + 2, "carry", "red", score=50)
+        weakest = fake_player(HUMAN + 1, "weakest", "red", score=2)
+        self.setup_roster([weakest, carry, fake_player(HUMAN + 6, "r3", "red", score=25)],
+                          [fake_player(HUMAN + 3, "b1", "blue", score=30),
+                           fake_player(HUMAN + 4, "b2", "blue", score=20)])
+        self.plugin.connect_times[carry.steam_id] = time()
+
+        self.plugin.even_and_balance(balance=False)
+
+        assert_player_was_put_on(weakest, "spectator")
+        self.assertEqual("red", carry.team)
+
+    def test_a_tie_on_score_is_broken_by_who_connected_last(self):
+        # Two players equally far behind: the newest of them sits out.
+        newest = fake_player(HUMAN + 2, "newest", "red", score=10)
+        self.setup_roster([fake_player(HUMAN + 1, "r1", "red", score=10), newest,
+                           fake_player(HUMAN + 6, "r3", "red", score=40)],
+                          [fake_player(HUMAN + 3, "b1", "blue", score=30),
+                           fake_player(HUMAN + 4, "b2", "blue", score=20)])
+        self.plugin.connect_times[newest.steam_id] = time()
+
+        self.plugin.even_and_balance(balance=False)
+
+        assert_player_was_put_on(newest, "spectator")
+
+    def test_a_player_without_usable_stats_counts_as_not_having_scored(self):
+        # A bot or a player who has only just spawned can come back without
+        # stats; that has to read as "no score yet", not throw mid-decision.
+        broken = fake_player(HUMAN + 2, "broken", "red")
+        del broken.score
+        self.assertEqual(0, self.plugin.player_score(broken))
+
+        class NoStats(object):
+            @property
+            def score(self):
+                raise AttributeError("no stats yet")
+
+        self.assertEqual(0, self.plugin.player_score(NoStats()))
 
     def test_spectator_warned_this_round_is_not_kicked_at_the_end_of_it(self):
         # Warned in phase 1, phase 2 comes ~10s later in the SAME round. They

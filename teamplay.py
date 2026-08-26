@@ -31,8 +31,8 @@
 #   Phase 2, one second before the round starts:
 #     - kick spectators that were warned in an EARLIER round and are still
 #       watching (they are treated as AFK)
-#     - even the teams by benching the last player to connect on the bigger
-#       team
+#     - even the teams by benching the lowest scorer on the bigger team
+#       (the last player to connect, while nobody has scored yet)
 #
 # Nothing is ever moved earlier than one second before a round starts, match
 # start included: the countdown is the window in which people join, and taking
@@ -451,7 +451,7 @@ class teamplay(minqlx.Plugin):
 
         self.announced_move = False
 
-        # The last player to connect on the bigger team is the one who sits out.
+        # The lowest scorer on the bigger team is the one who sits out.
         self.even_teams(plan)
 
         if balance:
@@ -460,7 +460,8 @@ class teamplay(minqlx.Plugin):
     def plan_even_teams(self, red, blue):
         """Work out who has to move, without moving anybody yet.
 
-        Returns [(player, destination, origin), ...]. Computed from local copies
+        Returns [(player, destination, origin, reason), ...] where reason says
+        why this player and not another. Computed from local copies
         of the rosters rather than re-reading self.teams() in a loop, which is
         what made the old plugins act on stale state. Announcing and applying
         both go through this, so the server can never say one name and then move
@@ -480,21 +481,24 @@ class teamplay(minqlx.Plugin):
             smaller_name = "blue" if diff > 0 else "red"
             bigger_name = "red" if diff > 0 else "blue"
 
-            player = self.last_joiner(bigger)
+            player = self.bench_candidate(bigger)
             if not player:
                 break
 
+            scores = [self.player_score(p) for p in bigger]
+            decided_on_score = min(scores) != max(scores)
             bigger.remove(player)
 
             if abs(diff) % 2 == 0:
                 # An even gap can be closed by moving somebody across, so
                 # nobody has to sit out.
                 smaller.append(player)
-                plan.append((player, smaller_name, bigger_name))
+                plan.append((player, smaller_name, bigger_name, None))
             else:
-                # An odd gap means somebody has to sit out. That is the last
-                # player to connect, and we owe them no warning for it.
-                plan.append((player, "spectator", bigger_name))
+                # An odd gap means somebody has to sit out. That is whoever is
+                # scoring least, and we owe them no warning for it.
+                reason = "lowest score" if decided_on_score else "connected last"
+                plan.append((player, "spectator", bigger_name, reason))
 
         return plan
 
@@ -524,7 +528,7 @@ class teamplay(minqlx.Plugin):
         one is a warning with a round to run, the other is about to happen.
         """
         parts = []
-        for player, destination, _origin in plan:
+        for player, destination, _origin, _reason in plan:
             if destination == "spectator":
                 parts.append("^3{}^7 will be specced".format(player.clean_name))
             else:
@@ -568,13 +572,13 @@ class teamplay(minqlx.Plugin):
 
     def even_teams(self, plan):
         """Apply a plan produced by plan_even_teams, saying what it did."""
-        for player, destination, origin in plan:
+        for player, destination, origin, reason in plan:
             if destination == "spectator":
                 self.benched[player.steam_id] = self.round_token
                 self.warned.pop(player.steam_id, None)
                 player.put("spectator")
-                self.msg("^6Uneven teams^7: {} connected last and was moved to spectator"
-                         .format(player.name))
+                self.msg("^6Uneven teams^7: {} was moved to spectator ({})"
+                         .format(player.name, reason))
             else:
                 player.put(destination)
                 self.msg("^6Uneven teams^7: moved {} from {} to {}"
@@ -595,11 +599,31 @@ class teamplay(minqlx.Plugin):
             self.connect_times[sid] = time.time()
         return self.connect_times[sid]
 
-    def last_joiner(self, team):
-        """The player on this team who most recently joined it."""
+    def player_score(self, player):
+        """This player's score, treating a missing one as zero.
+
+        Bots and players who have only just spawned can both come back without
+        usable stats, and that has to read as "has not scored yet" rather than
+        throw in the middle of evening the teams.
+        """
+        try:
+            score = player.score
+        except Exception:
+            return 0
+        return score if isinstance(score, int) else 0
+
+    def bench_candidate(self, team):
+        """The player on this team who should sit out.
+
+        Lowest score first: once a game is under way the fair person to sit
+        down is the one contributing least, not whoever happened to walk in
+        last. Connect time breaks ties toward the newest arrival, which is also
+        what settles it at the start of a game, when every score is still 0 and
+        the rule falls back to exactly "last to connect".
+        """
         if not team:
             return None
-        return max(team, key=self.find_time)
+        return max(team, key=lambda p: (-self.player_score(p), self.find_time(p)))
 
     def kick_warned(self, spectators):
         if not self.kicking_enabled():
