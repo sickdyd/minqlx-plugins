@@ -43,8 +43,8 @@
 # countdown: moving somebody mid round is the sudden change people object to.
 #
 # During a match the ratings alone are not enough to justify moving anyone. The
-# scoreline has to agree: the game must be genuinely one sided (gap above
-# qlx_teamplay_score_gap) AND the team the ratings favour must be the one
+# scoreline has to agree: the game must be genuinely one sided (gap of at
+# least qlx_teamplay_score_gap) AND the team the ratings favour must be the one
 # winning. If the underdog is ahead, the ratings are wrong about this game and a
 # swap would hand the stronger player to the side already winning. Match start
 # is exempt -- at 0-0 there is no scoreline, and that is the cheapest moment to
@@ -82,7 +82,7 @@
 #                                        with !autokick on|off (admin)
 # - set qlx_teamplay_balance "1"         skill balancing on/off
 # - set qlx_teamplay_score_gap "3"       mid-match: only balance once one team
-#                                        is more than this many rounds ahead
+#                                        is this many rounds ahead or more
 
 import minqlx
 import time
@@ -775,7 +775,7 @@ class teamplay(minqlx.Plugin):
         Ratings are a guess about a game; the score is what actually happened.
         Two things have to hold before we disturb a match in progress:
 
-          - the game has to be genuinely one sided (score gap above
+          - the game has to be genuinely one sided (score gap of at least
             qlx_teamplay_score_gap), not merely predicted to be
           - the team the ratings favour has to be the one winning. If the
             underdog is ahead, the ratings are wrong about this game, and
@@ -797,7 +797,7 @@ class teamplay(minqlx.Plugin):
             # same line with "if red_score + blue_score >= 1".
             return True, None
 
-        if abs(red_score - blue_score) <= gap_needed:
+        if abs(red_score - blue_score) < gap_needed:
             return False, "the game is close ({})".format(score)
 
         ratings = self.team_ratings()

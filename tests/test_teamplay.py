@@ -883,6 +883,19 @@ class TestTeamplay(unittest.TestCase):
         self.score_setup(red_score=5, blue_score=3, red_rating=1800, blue_rating=1300)
         self.assertFalse(self.plugin.scoreline_agrees())
 
+    def test_a_gap_of_exactly_the_configured_size_is_one_sided_enough(self):
+        # The gap is the threshold, not the number to beat: 3 rounds apart is
+        # already one sided, so 4-1 balances.
+        self.score_setup(red_score=4, blue_score=1, red_rating=1800, blue_rating=1300)
+        self.assertTrue(self.plugin.scoreline_agrees())
+
+    def test_a_gap_one_short_of_the_configured_size_is_still_close(self):
+        self.score_setup(red_score=3, blue_score=1, red_rating=1800, blue_rating=1300)
+        agrees, why_not = self.plugin.scoreline_verdict()
+
+        self.assertFalse(agrees)
+        self.assertEqual("the game is close (3-1)", why_not)
+
     def test_a_one_sided_game_going_the_way_the_ratings_predict_is_balanced(self):
         self.score_setup(red_score=6, blue_score=1, red_rating=1800, blue_rating=1300)
         self.assertTrue(self.plugin.scoreline_agrees())
