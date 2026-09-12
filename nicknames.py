@@ -84,7 +84,14 @@ class nicknames(minqlx.Plugin):
             player.tell(f"^1qlove answered {response.status_code}^7 while looking up nicknames.")
             return
 
-        self.show(player, response.json().get("data") or {})
+        try:
+            data = response.json().get("data") or {}
+        except ValueError as e:
+            self.logger.warning(f"nicknames: {url} returned an unreadable body: {e}")
+            player.tell("^1qlove gave an unreadable answer^7 while looking up nicknames.")
+            return
+
+        self.show(player, data)
 
     def show(self, player, data):
         nicks = data.get("nicknames") or []

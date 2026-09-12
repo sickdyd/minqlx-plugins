@@ -121,6 +121,15 @@ class TestNicknames(unittest.TestCase):
 
         assert_player_was_told(self.admin, contains("Could not reach qlove"))
 
+    def test_tells_the_admin_when_the_answer_is_not_json(self):
+        broken = api_response(200)
+        when(broken).json().thenRaise(ValueError("Expecting value"))
+        self.stub_api(broken)
+
+        self.plugin.lookup(self.admin, TARGET)
+
+        assert_player_was_told(self.admin, contains("unreadable answer"))
+
     def test_tells_the_admin_when_there_is_no_history_yet(self):
         empty = {"data": {"steam_id": str(TARGET), "name": "^1Alpha", "nicknames": []}}
         self.stub_api(api_response(200, empty))
