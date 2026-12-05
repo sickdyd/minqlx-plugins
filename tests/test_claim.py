@@ -1,4 +1,5 @@
-from minqlx_plugin_test import setup_plugin, setup_cvars, fake_player, assert_player_was_told, unstub
+from minqlx_plugin_test import setup_plugin, setup_cvars, fake_player, assert_player_was_told, unstub, \
+    connected_players
 
 import re
 import unittest
@@ -41,6 +42,10 @@ class TestClaim(unittest.TestCase):
         when(self.player).tell(any_).thenReturn(None)
         self.now = 1000.0
         when(self.plugin).now().thenAnswer(lambda: self.now)
+        when(self.plugin).is_vote_active().thenReturn(False)
+        minqlx.next_frame_tasks.clear()
+        self.connected = {}
+        self.connect(self.player)
 
     def tearDown(self):
         for event, handler, priority in list(getattr(self.plugin, "_hooks", [])):
@@ -48,6 +53,24 @@ class TestClaim(unittest.TestCase):
         for cmd in list(getattr(self.plugin, "_commands", [])):
             minqlx.COMMANDS.remove_command(cmd)
         unstub()
+
+    def connect(self, *players):
+        """Makes Plugin.player(steam_id) find these players (latest wins)."""
+        self.connected = {**self.connected, **{p.steam_id: p for p in players}}
+        connected_players(*self.connected.values())
+
+    def disconnect_all(self):
+        for steam_id in self.connected:
+            when2(minqlx.Plugin.player, steam_id).thenReturn(None)
+        self.connected = {}
+        connected_players()
+
+    @staticmethod
+    def run_frame():
+        """Runs what the plugin queued with minqlx.next_frame (main thread)."""
+        while minqlx.next_frame_tasks:
+            func, args, kwargs = minqlx.next_frame_tasks.popleft()
+            func(*args, **kwargs)
 
     def stub_submit(self):
         when(self.plugin).submit(any_, any_, any_, any_).thenReturn(None)
@@ -171,6 +194,7 @@ class TestClaim(unittest.TestCase):
         self.stub_post(status_code)
 
         self.plugin.post_claim(self.player, HOST, SECRET, VALID_CODE)
+        self.run_frame()
 
         assert_player_was_told(self.player, message)
 
@@ -178,6 +202,7 @@ class TestClaim(unittest.TestCase):
         self.stub_post(200)
 
         self.plugin.post_claim(self.player, HOST, SECRET, VALID_CODE)
+        self.run_frame()
 
         assert_player_was_told(self.player, "^2Signed in on the website as you.^7 Go back to your browser.")
         assert_player_was_told(self.player, "^7Only use codes you got yourself on ^5voxac10.netlify.app^7.")
@@ -224,6 +249,7 @@ class TestClaim(unittest.TestCase):
             requests.ConnectionError("connection refused"))
 
         self.plugin.post_claim(self.player, HOST, SECRET, VALID_CODE)
+        self.run_frame()
 
         assert_player_was_told(self.player, claim_module.MSG_UNAVAILABLE)
 
@@ -231,6 +257,7 @@ class TestClaim(unittest.TestCase):
         when(requests).post(any_, json=any_, headers=any_, timeout=any_).thenRaise(requests.Timeout("slow"))
 
         self.plugin.post_claim(self.player, HOST, SECRET, VALID_CODE)
+        self.run_frame()
 
         assert_player_was_told(self.player, claim_module.MSG_UNAVAILABLE)
 
@@ -318,6 +345,420 @@ class TestClaim(unittest.TestCase):
         self.assertEqual(len(warnings), 1)
         self.assertIn("qlx_qloveClaimSecret", warnings[0])
 
+    # --- join and sign in (password cvar + !yes) -----------------------------
+
+    def joined_player(self, password, steam_id=HUMAN_STEAM_ID, name="Joiner", id=6):
+        player = fake_player(steam_id, name, "spectator", id=id)
+        player.cvars = {} if password is None else {"password": password, "name": name}
+        when(player).tell(any_).thenReturn(None)
+        when(player).center_print(any_).thenReturn(None)
+        self.connect(player)
+        return player
+
+    def test_prompt_on_load_with_valid_password_cvar(self):
+        player = self.joined_player(" abc234 ")
+
+        minqlx.EVENT_DISPATCHERS["player_loaded"].dispatch(player)
+
+        for line in claim_module.MSG_JOIN_PROMPT:
+            assert_player_was_told(player, line)
+        verify(player).center_print(claim_module.MSG_JOIN_CENTER)
+        self.assertEqual(self.plugin.pending, {HUMAN_STEAM_ID: (VALID_CODE, self.now)})
+
+    def test_prompt_wording_warns_against_other_peoples_links(self):
+        self.assertEqual(claim_module.MSG_JOIN_PROMPT, (
+            "^3Website sign-in:^7 type ^2!yes^7 to sign in to ^5voxac10.netlify.app^7.",
+            "^7Only do this if YOU just clicked ^6Join and sign in^7 there.",
+            "^1Never for links from other people.^7",
+        ))
+
+    def test_no_prompt_for_invalid_or_missing_password(self):
+        for password in (None, "", "secretpw", "ABC23", "ABCDE1", "ABC 234"):
+            player = self.joined_player(password)
+
+            self.plugin.handle_player_loaded(player)
+
+            verify(player, times=0).tell(any_)
+            verify(player, times=0).center_print(any_)
+        self.assertEqual(self.plugin.pending, {})
+
+    def test_no_prompt_for_bots(self):
+        bot = self.joined_player(VALID_CODE, steam_id=0, name="Anarki")
+        flagged = self.joined_player(VALID_CODE, steam_id=HUMAN_STEAM_ID + 5, name="Flagged")
+        flagged.is_bot = True
+
+        self.plugin.handle_player_loaded(bot)
+        self.plugin.handle_player_loaded(flagged)
+
+        verify(bot, times=0).tell(any_)
+        verify(flagged, times=0).tell(any_)
+        self.assertEqual(self.plugin.pending, {})
+
+    def test_no_second_prompt_for_same_pair_on_map_change(self):
+        player = self.joined_player(VALID_CODE)
+
+        self.plugin.handle_player_loaded(player)
+        self.plugin.handle_player_loaded(player)  # map change: no disconnect
+        self.plugin.handle_player_loaded(player)
+
+        assert_player_was_told(player, claim_module.MSG_JOIN_PROMPT[0], times=1)
+
+    def test_reconnect_with_the_same_code_prompts_again(self):
+        player = self.joined_player(VALID_CODE)
+        other = self.joined_player("HJKMNP", steam_id=HUMAN_STEAM_ID + 1, name="Other", id=7)
+        self.plugin.handle_player_loaded(player)
+        self.plugin.handle_player_loaded(other)
+
+        self.plugin.handle_player_disconnect(player, "disconnected")
+
+        self.assertEqual(list(self.plugin.prompted), [(HUMAN_STEAM_ID + 1, "HJKMNP")])
+        self.plugin.handle_player_loaded(player)  # the site's "try again" link reuses the code
+        assert_player_was_told(player, claim_module.MSG_JOIN_PROMPT[0], times=2)
+        self.assertEqual(self.plugin.pending[HUMAN_STEAM_ID], (VALID_CODE, self.now))
+
+    def test_new_code_for_same_player_prompts_again(self):
+        player = self.joined_player(VALID_CODE)
+        self.plugin.handle_player_loaded(player)
+        player.cvars = {"password": "HJKMNP"}
+
+        self.plugin.handle_player_loaded(player)
+
+        assert_player_was_told(player, claim_module.MSG_JOIN_PROMPT[0], times=2)
+        self.assertEqual(self.plugin.pending, {HUMAN_STEAM_ID: ("HJKMNP", self.now)})
+
+    def test_prompted_pairs_are_bounded(self):
+        for i in range(claim_module.PROMPTED_MAX + 5):
+            self.plugin.remember_prompted((HUMAN_STEAM_ID + i, VALID_CODE))
+
+        self.assertEqual(len(self.plugin.prompted), claim_module.PROMPTED_MAX)
+        self.assertNotIn((HUMAN_STEAM_ID, VALID_CODE), self.plugin.prompted)
+        self.assertIn((HUMAN_STEAM_ID + claim_module.PROMPTED_MAX + 4, VALID_CODE), self.plugin.prompted)
+
+    def test_prompt_log_never_contains_the_code(self):
+        player = self.joined_player(VALID_CODE)
+        messages = []
+        when(self.plugin.logger).debug(any_).thenAnswer(lambda m: messages.append(m))
+        when(self.plugin.logger).info(any_).thenAnswer(lambda m: messages.append(m))
+
+        self.plugin.handle_player_loaded(player)
+
+        self.assertTrue(messages)
+        for message in messages:
+            self.assertNotIn(VALID_CODE, message)
+
+    def test_yes_claims_stored_code_with_the_same_http_call(self):
+        player = self.joined_player(VALID_CODE)
+        self.plugin.handle_player_loaded(player)
+        when(self.plugin).submit(any_, any_, any_, any_).thenAnswer(self.plugin.post_claim)
+        self.stub_post(200)
+
+        result = self.plugin.cmd_yes(player, ["!yes"], minqlx.CHAT_CHANNEL)
+        self.run_frame()
+
+        self.assertEqual(result, minqlx.RET_STOP_ALL)
+        verify(requests).post(
+            HOST + "/api/v1/auth/game_login/claim",
+            json={"code": VALID_CODE, "steam_id": str(HUMAN_STEAM_ID), "name": "Joiner"},
+            headers={"X-Game-Claim-Secret": SECRET},
+            timeout=5,
+        )
+        for line in claim_module.MSG_SUCCESS:
+            assert_player_was_told(player, line)
+        self.assertEqual(self.plugin.pending, {})
+        self.assertIn((HUMAN_STEAM_ID, VALID_CODE), self.plugin.prompted)
+
+    def test_yes_is_stopped_by_the_real_minqlx_dispatch(self):
+        player = self.joined_player(VALID_CODE)
+        self.plugin.handle_player_loaded(player)
+        self.stub_submit()
+
+        result = minqlx.EVENT_DISPATCHERS["chat"].dispatch(player, "!yes", minqlx.CHAT_CHANNEL)
+
+        self.assertIs(result, False)
+        verify(self.plugin).submit(player, HOST, SECRET, VALID_CODE)
+
+    def test_yes_twice_claims_once_after_a_final_answer(self):
+        player = self.joined_player(VALID_CODE)
+        self.plugin.handle_player_loaded(player)
+        when(self.plugin).submit(any_, any_, any_, any_).thenAnswer(self.plugin.post_claim)
+        self.stub_post(200)
+
+        self.plugin.cmd_yes(player, ["!yes"], minqlx.CHAT_CHANNEL)
+        self.run_frame()
+        self.plugin.cmd_yes(player, ["!yes"], minqlx.CHAT_CHANNEL)
+
+        verify(self.plugin, times=1).submit(any_, any_, any_, any_)
+        assert_player_was_told(player, claim_module.MSG_NOTHING_TO_CONFIRM[0])
+
+    def test_yes_without_pending_gives_hint(self):
+        self.stub_submit()
+
+        result = self.plugin.cmd_yes(self.player, ["!yes"], minqlx.CHAT_CHANNEL)
+
+        self.assertEqual(result, minqlx.RET_STOP_ALL)
+        assert_player_was_told(self.player, "^7Nothing to confirm.")
+        assert_player_was_told(
+            self.player, "^7To sign in on the website, get a code there and type ^6!claim CODE^7.")
+        verify(self.plugin, times=0).submit(any_, any_, any_, any_)
+
+    def test_yes_without_pending_during_a_vote_passes_through_to_essentials(self):
+        when(self.plugin).is_vote_active().thenReturn(True)
+
+        result = self.plugin.cmd_yes(self.player, ["!yes"], minqlx.CHAT_CHANNEL)
+
+        self.assertEqual(result, minqlx.RET_NONE)
+        verify(self.player, times=0).tell(any_)
+
+    def test_yes_with_pending_during_a_vote_still_claims(self):
+        when(self.plugin).is_vote_active().thenReturn(True)
+        player = self.joined_player(VALID_CODE)
+        self.plugin.handle_player_loaded(player)
+        self.stub_submit()
+
+        result = self.plugin.cmd_yes(player, ["!yes"], minqlx.CHAT_CHANNEL)
+
+        self.assertEqual(result, minqlx.RET_STOP_ALL)
+        verify(self.plugin).submit(player, HOST, SECRET, VALID_CODE)
+
+    def test_yes_after_pending_expired_gives_hint(self):
+        player = self.joined_player(VALID_CODE)
+        self.plugin.handle_player_loaded(player)
+        self.stub_submit()
+        self.now += claim_module.PENDING_TTL_SECONDS + 1
+
+        result = self.plugin.cmd_yes(player, ["!yes"], minqlx.CHAT_CHANNEL)
+
+        self.assertEqual(result, minqlx.RET_STOP_ALL)
+        verify(self.plugin, times=0).submit(any_, any_, any_, any_)
+        assert_player_was_told(player, claim_module.MSG_NOTHING_TO_CONFIRM[0])
+        self.assertEqual(self.plugin.pending, {})
+
+    def test_yes_just_before_expiry_still_claims(self):
+        player = self.joined_player(VALID_CODE)
+        self.plugin.handle_player_loaded(player)
+        self.stub_submit()
+        self.now += claim_module.PENDING_TTL_SECONDS - 1
+
+        self.plugin.cmd_yes(player, ["!yes"], minqlx.CHAT_CHANNEL)
+
+        verify(self.plugin).submit(player, HOST, SECRET, VALID_CODE)
+
+    def test_yes_uses_the_same_rate_limit_as_claim(self):
+        player = self.joined_player(VALID_CODE)
+        self.stub_submit()
+        for _ in range(claim_module.RATE_LIMIT_ATTEMPTS):
+            self.plugin.cmd_claim(player, ["!claim", "bad"], minqlx.CHAT_CHANNEL)
+        self.plugin.handle_player_loaded(player)
+
+        self.plugin.cmd_yes(player, ["!yes"], minqlx.CHAT_CHANNEL)
+
+        verify(self.plugin, times=0).submit(any_, any_, any_, any_)
+        assert_player_was_told(player, claim_module.MSG_RATE_LIMITED)
+        self.assertEqual(self.plugin.peek_pending(HUMAN_STEAM_ID), VALID_CODE)
+
+        self.now += claim_module.RATE_LIMIT_WINDOW_SECONDS + 1
+        self.plugin.cmd_yes(player, ["!yes"], minqlx.CHAT_CHANNEL)
+
+        verify(self.plugin).submit(player, HOST, SECRET, VALID_CODE)
+
+    def test_yes_with_empty_secret_tells_not_set_up(self):
+        player = self.joined_player(VALID_CODE)
+        self.plugin.handle_player_loaded(player)
+        self.stub_submit()
+        setup_cvars({"qlx_qloveClaimSecret": ""})
+        when(self.plugin.logger).warning(any_).thenReturn(None)
+
+        self.plugin.cmd_yes(player, ["!yes"], minqlx.CHAT_CHANNEL)
+
+        assert_player_was_told(player, claim_module.MSG_NOT_SET_UP)
+        verify(self.plugin, times=0).submit(any_, any_, any_, any_)
+        self.assertEqual(self.plugin.peek_pending(HUMAN_STEAM_ID), VALID_CODE)
+
+    def test_yes_is_stopped_even_if_processing_raises(self):
+        player = self.joined_player(VALID_CODE)
+        self.plugin.handle_player_loaded(player)
+        when(self.plugin).process(any_, any_).thenRaise(RuntimeError("boom"))
+        when2(minqlx.log_exception, any_).thenReturn(None)
+
+        result = self.plugin.cmd_yes(player, ["!yes"], minqlx.CHAT_CHANNEL)
+
+        self.assertEqual(result, minqlx.RET_STOP_ALL)
+        assert_player_was_told(player, claim_module.MSG_UNAVAILABLE)
+        self.assertEqual(self.plugin.peek_pending(HUMAN_STEAM_ID), VALID_CODE)
+
+    def test_disconnect_clears_pending_for_that_player_only(self):
+        player = self.joined_player(VALID_CODE)
+        other = self.joined_player("HJKMNP", steam_id=HUMAN_STEAM_ID + 1, name="Other", id=7)
+        self.plugin.handle_player_loaded(player)
+        self.plugin.handle_player_loaded(other)
+
+        self.plugin.handle_player_disconnect(player, "disconnected")
+
+        self.assertEqual(self.plugin.pending, {HUMAN_STEAM_ID + 1: ("HJKMNP", self.now)})
+
+    # --- !yes keeps the pending code until a final answer -------------------
+
+    def yes_with_http(self, status_code=None, error=None):
+        """Prompts a joined player, types !yes and runs the HTTP call and the
+        main-thread reply synchronously. Returns the player."""
+        player = self.joined_player(VALID_CODE)
+        self.plugin.handle_player_loaded(player)
+        when(self.plugin).submit(any_, any_, any_, any_).thenAnswer(self.plugin.post_claim)
+        when(self.plugin.logger).warning(any_).thenReturn(None)
+        if error is not None:
+            when(requests).post(any_, json=any_, headers=any_, timeout=any_).thenRaise(error)
+        else:
+            self.stub_post(status_code)
+
+        result = self.plugin.cmd_yes(player, ["!yes"], minqlx.CHAT_CHANNEL)
+        self.assertEqual(result, minqlx.RET_STOP_ALL)
+        self.run_frame()
+        return player
+
+    def test_final_answers_clear_the_pending_code(self):
+        for status_code, message in ((200, claim_module.MSG_SUCCESS[0]), (404, claim_module.MSG_UNKNOWN),
+                                     (409, claim_module.MSG_USED), (422, claim_module.MSG_REFUSED)):
+            self.plugin.pending = {}
+            self.plugin.prompted = claim_module.OrderedDict()
+
+            player = self.yes_with_http(status_code)
+
+            assert_player_was_told(player, message)
+            self.assertEqual(self.plugin.pending, {}, status_code)
+
+    def test_temporary_failures_keep_the_pending_code(self):
+        cases = ((429, claim_module.MSG_RATE_LIMITED), (401, claim_module.MSG_UNAVAILABLE),
+                 (500, claim_module.MSG_UNAVAILABLE), (503, claim_module.MSG_UNAVAILABLE))
+        for status_code, message in cases:
+            self.plugin.pending = {}
+            self.plugin.prompted = claim_module.OrderedDict()
+
+            player = self.yes_with_http(status_code)
+
+            assert_player_was_told(player, message)
+            self.assertEqual(self.plugin.peek_pending(HUMAN_STEAM_ID), VALID_CODE, status_code)
+
+    def test_network_errors_keep_the_pending_code_and_yes_can_retry(self):
+        player = self.yes_with_http(error=requests.ConnectionError("refused"))
+
+        assert_player_was_told(player, claim_module.MSG_UNAVAILABLE)
+        self.assertEqual(self.plugin.peek_pending(HUMAN_STEAM_ID), VALID_CODE)
+
+        self.stub_post(200)
+        self.plugin.cmd_yes(player, ["!yes"], minqlx.CHAT_CHANNEL)
+        self.run_frame()
+
+        assert_player_was_told(player, claim_module.MSG_SUCCESS[0])
+        self.assertEqual(self.plugin.pending, {})
+
+    def test_bot_refusal_clears_the_pending_code(self):
+        bot = self.joined_player(None, steam_id=0, name="Anarki", id=8)
+        self.plugin.pending = {0: (VALID_CODE, self.now)}
+        self.stub_submit()
+
+        self.plugin.cmd_yes(bot, ["!yes"], minqlx.CHAT_CHANNEL)
+
+        assert_player_was_told(bot, claim_module.MSG_BOT)
+        self.assertEqual(self.plugin.pending, {})
+
+    def test_claim_with_the_pending_code_settles_it_too(self):
+        player = self.joined_player(VALID_CODE)
+        self.plugin.handle_player_loaded(player)
+        when(self.plugin).submit(any_, any_, any_, any_).thenAnswer(self.plugin.post_claim)
+        self.stub_post(200)
+
+        self.plugin.cmd_claim(player, ["!claim", VALID_CODE], minqlx.CHAT_CHANNEL)
+        self.run_frame()
+
+        self.assertEqual(self.plugin.pending, {})
+
+    def test_final_answer_for_another_code_keeps_the_pending_code(self):
+        self.plugin.pending = {HUMAN_STEAM_ID: (VALID_CODE, self.now)}
+
+        self.plugin.deliver(HUMAN_STEAM_ID, "HJKMNP", claim_module.MSG_USED, True)
+        self.run_frame()
+
+        self.assertEqual(self.plugin.peek_pending(HUMAN_STEAM_ID), VALID_CODE)
+
+    # --- threading: replies go back on the main thread ----------------------
+
+    def test_submit_is_a_minqlx_thread(self):
+        when(self.plugin).post_claim(any_, any_, any_, any_).thenReturn(None)
+
+        thread = self.plugin.submit(self.player, HOST, SECRET, VALID_CODE)
+        thread.join(2)
+
+        self.assertTrue(thread.name.endswith("minqlxthread"), thread.name)
+        verify(self.plugin).post_claim(self.player, HOST, SECRET, VALID_CODE)
+
+    def test_replies_wait_for_the_next_frame(self):
+        self.stub_post(200)
+
+        self.plugin.post_claim(self.player, HOST, SECRET, VALID_CODE)
+
+        verify(self.player, times=0).tell(any_)
+        self.run_frame()
+        assert_player_was_told(self.player, claim_module.MSG_SUCCESS[0])
+
+    def test_reply_is_dropped_when_the_player_left(self):
+        self.stub_post(200)
+        self.plugin.post_claim(self.player, HOST, SECRET, VALID_CODE)
+        self.disconnect_all()
+
+        self.run_frame()
+
+        verify(self.player, times=0).tell(any_)
+
+    def test_reply_goes_to_the_steam_id_not_the_old_player_object(self):
+        self.stub_post(404)
+        self.plugin.post_claim(self.player, HOST, SECRET, VALID_CODE)
+        rejoined = fake_player(HUMAN_STEAM_ID, "Player", "spectator", id=9)
+        when(rejoined).tell(any_).thenReturn(None)
+        self.connect(rejoined)
+
+        self.run_frame()
+
+        verify(self.player, times=0).tell(any_)
+        assert_player_was_told(rejoined, claim_module.MSG_UNKNOWN)
+
+    # --- global rate limit ---------------------------------------------------
+
+    def test_global_limit_across_players(self):
+        self.stub_submit()
+        per_player = claim_module.RATE_LIMIT_ATTEMPTS
+        players = []
+        for i in range(claim_module.GLOBAL_RATE_LIMIT_ATTEMPTS // per_player + 1):
+            p = fake_player(HUMAN_STEAM_ID + 100 + i, f"P{i}", "red", id=10 + i)
+            when(p).tell(any_).thenReturn(None)
+            players.append(p)
+
+        for p in players[:-1]:
+            for _ in range(per_player):
+                self.plugin.cmd_claim(p, ["!claim", VALID_CODE], minqlx.CHAT_CHANNEL)
+        result = self.plugin.cmd_claim(players[-1], ["!claim", VALID_CODE], minqlx.CHAT_CHANNEL)
+
+        self.assertEqual(result, minqlx.RET_STOP_ALL)
+        verify(self.plugin, times=claim_module.GLOBAL_RATE_LIMIT_ATTEMPTS).submit(any_, any_, any_, any_)
+        assert_player_was_told(players[-1], claim_module.MSG_RATE_LIMITED)
+
+        self.now += claim_module.RATE_LIMIT_WINDOW_SECONDS + 1
+        self.plugin.cmd_claim(players[-1], ["!claim", VALID_CODE], minqlx.CHAT_CHANNEL)
+        verify(self.plugin, times=claim_module.GLOBAL_RATE_LIMIT_ATTEMPTS + 1).submit(any_, any_, any_, any_)
+
+    def test_load_errors_are_logged_not_raised(self):
+        player = self.joined_player(VALID_CODE)
+        when(self.plugin).prompt_join_sign_in(any_).thenRaise(RuntimeError("boom"))
+        when2(minqlx.log_exception, any_).thenReturn(None)
+
+        self.plugin.handle_player_loaded(player)
+
+        verify(minqlx).log_exception(self.plugin)
+
+    def test_join_messages_fit_the_chat_width(self):
+        for line in claim_module.MSG_JOIN_PROMPT + claim_module.MSG_NOTHING_TO_CONFIRM:
+            self.assertLessEqual(len(re.sub(r"\^[0-9]", "", line)), 80, line)
+
     def setUp_player(self):
         self.player = fake_player(HUMAN_STEAM_ID, "Player", "red", id=3)
         when(self.player).tell(any_).thenReturn(None)
+        self.connect(self.player)

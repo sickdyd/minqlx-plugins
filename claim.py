@@ -10,6 +10,34 @@
 # (\!claim CODE). Quake Live has no private message path to the server, so
 # there is no "tell" variant.
 #
+#   Join and sign in     (website button, then !yes in game)
+#
+# The website can also offer a Steam link of the form
+#   steam://run/282440//+password CODE +connect ip:port
+# The client then sends "password CODE" in its userinfo (our servers have
+# no g_password, so it does nothing for access) and minqlx exposes it as
+# player.cvars["password"]. When such a player has loaded, the plugin asks
+# them privately to type !yes; only then is the code claimed, through the
+# exact same path as "!claim CODE". It is never claimed automatically: a
+# link carrying someone else's code would otherwise sign THEIR browser in
+# as this player. The password stays set for the whole client session, so
+# each (steam_id, code) pair is prompted at most once per server process.
+# A prompt expires after 10 minutes or when the player disconnects. A
+# disconnect also forgets the player's prompted pairs (map changes do not
+# fire player_disconnect), so rejoining with the same code prompts again.
+# !yes keeps the pending code until the claim reaches a final answer
+# (signed in, unknown/expired, already used, refused, bot), so after a
+# rate limit, an outage or a network error the player can just type !yes
+# again.
+#
+# The HTTP request runs on a minqlx thread; its reply is delivered on the
+# main thread (minqlx.next_frame) to whoever has that Steam ID at that
+# moment, so a reply never goes to a different player who took the slot.
+#
+# essentials.py also has !yes (permission 2, passes the current vote).
+# When the player has nothing to confirm and a vote is active, cmd_yes lets
+# the command through untouched so that one keeps working.
+#
 # The code must never be shown to other players. minqlx dispatches chat
 # commands before the chat line is broadcast (ChatEventDispatcher.dispatch
 # calls COMMANDS.handle_input first), and a command handler that returns
@@ -31,11 +59,12 @@
 
 import re
 import time
+from collections import OrderedDict
 
 import minqlx
 import requests
 
-VERSION = "v1.0"
+VERSION = "v1.1"
 
 CLAIM_PATH = "/api/v1/auth/game_login/claim"
 SECRET_HEADER = "X-Game-Claim-Secret"
@@ -45,8 +74,15 @@ COMMAND_NAME = "claim"
 DEFAULT_COMMAND_PREFIX = "!"
 CODE_PATTERN = re.compile(r"^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{6}$")
 
+YES_COMMAND_NAME = "yes"
+PASSWORD_CVAR = "password"
+PENDING_TTL_SECONDS = 10 * 60
+PROMPTED_MAX = 1000
+
 RATE_LIMIT_ATTEMPTS = 5
 RATE_LIMIT_WINDOW_SECONDS = 60
+# Across all players, on top of the per-player limit.
+GLOBAL_RATE_LIMIT_ATTEMPTS = 20
 
 # Every real (individual) SteamID64 is at least this; bots have 0.
 STEAM_ID64_BASE = 76561197960265728
@@ -74,12 +110,28 @@ MSG_USED = "^7That code was already used."
 MSG_REFUSED = "^7This account can't sign in (bots are not allowed)."
 MSG_UNAVAILABLE = "^7Sign-in from the game is unavailable right now, try again later."
 
+MSG_JOIN_PROMPT = (
+    f"^3Website sign-in:^7 type ^2!yes^7 to sign in to ^5{SITE}^7.",
+    "^7Only do this if YOU just clicked ^6Join and sign in^7 there.",
+    "^1Never for links from other people.^7",
+)
+MSG_JOIN_CENTER = "^3Website sign-in:^7 type ^2!yes^7 in chat to confirm"
+MSG_NOTHING_TO_CONFIRM = (
+    "^7Nothing to confirm.",
+    "^7To sign in on the website, get a code there and type ^6!claim CODE^7.",
+)
+
 RESPONSE_MESSAGES = {
     200: MSG_SUCCESS,
     404: MSG_UNKNOWN,
     409: MSG_USED,
     422: MSG_REFUSED,
+    429: MSG_RATE_LIMITED,
 }
+
+# HTTP statuses that settle a code for good: a pending join sign-in is
+# dropped. Anything else (429, 401, 5xx, network errors) keeps it.
+FINAL_STATUSES = frozenset((200, 404, 409, 422))
 
 
 class claim(minqlx.Plugin):
@@ -91,9 +143,17 @@ class claim(minqlx.Plugin):
 
         # steam_id -> tuple of monotonic timestamps of recent attempts.
         self.attempts = {}
+        # steam_id -> (code, monotonic timestamp) of a join sign-in waiting for !yes.
+        self.pending = {}
+        # (steam_id, code) pairs already prompted, oldest first, at most PROMPTED_MAX.
+        self.prompted = OrderedDict()
 
         self.add_command(COMMAND_NAME, self.cmd_claim, permission=0, client_cmd_perm=0,
                          priority=minqlx.PRI_HIGHEST, usage="<CODE>")
+        self.add_command(YES_COMMAND_NAME, self.cmd_yes, permission=0, client_cmd_perm=0,
+                         priority=minqlx.PRI_HIGHEST)
+        self.add_hook("player_loaded", self.handle_player_loaded)
+        self.add_hook("player_disconnect", self.handle_player_disconnect)
         self.add_hook("chat", self.handle_chat, priority=minqlx.PRI_HIGHEST)
         self.add_hook("command", self.handle_command, priority=minqlx.PRI_HIGHEST)
 
@@ -109,6 +169,33 @@ class claim(minqlx.Plugin):
             minqlx.log_exception(self)
             self.safe_tell(player, MSG_UNAVAILABLE)
         return minqlx.RET_STOP_ALL
+
+    def cmd_yes(self, player, msg, channel):
+        """Confirms a pending join sign-in. Stops the chat line, except when
+        there is nothing to confirm and a vote is active (essentials' !yes)."""
+        try:
+            code = self.peek_pending(player.steam_id)
+            if code is None:
+                if self.is_vote_active():
+                    return minqlx.RET_NONE
+                self.tell_lines(player, MSG_NOTHING_TO_CONFIRM)
+            else:
+                self.process(player, code)
+        except Exception:
+            minqlx.log_exception(self)
+            self.safe_tell(player, MSG_UNAVAILABLE)
+        return minqlx.RET_STOP_ALL
+
+    def handle_player_loaded(self, player):
+        try:
+            self.prompt_join_sign_in(player)
+        except Exception:
+            minqlx.log_exception(self)
+
+    def handle_player_disconnect(self, player, reason):
+        steam_id = getattr(player, "steam_id", None)
+        self.pending = {sid: entry for sid, entry in self.pending.items() if sid != steam_id}
+        self.prompted = OrderedDict((key, None) for key in self.prompted if key[0] != steam_id)
 
     def handle_chat(self, player, msg, channel):
         """Safety net: only reached when the command above did not stop the
@@ -139,6 +226,7 @@ class claim(minqlx.Plugin):
 
     def process(self, player, raw_code):
         if self.is_bot(player):
+            self.settle_pending(player.steam_id, self.normalize_code(raw_code))
             player.tell(MSG_BOT)
             return
 
@@ -159,6 +247,53 @@ class claim(minqlx.Plugin):
 
         host = (self.get_cvar("qlx_qloveLeaderboardsHost") or "").rstrip("/")
         self.submit(player, host, secret, code)
+
+    def prompt_join_sign_in(self, player):
+        """Asks the player to confirm with !yes when they joined with a code
+        in their password cvar. Each (steam_id, code) pair is asked once."""
+        if self.is_bot(player):
+            return
+
+        cvars = getattr(player, "cvars", None) or {}
+        code = self.normalize_code(cvars.get(PASSWORD_CVAR))
+        if code is None:
+            return
+
+        key = (player.steam_id, code)
+        if key in self.prompted:
+            return
+
+        self.remember_prompted(key)
+        self.pending = {**self.live_pending(), player.steam_id: (code, self.now())}
+        self.logger.debug(f"claim: join sign-in prompt for {player.steam_id}")
+        self.tell_lines(player, MSG_JOIN_PROMPT)
+        player.center_print(MSG_JOIN_CENTER)
+
+    def remember_prompted(self, key):
+        prompted = OrderedDict(self.prompted)
+        prompted[key] = None
+        while len(prompted) > PROMPTED_MAX:
+            prompted.popitem(last=False)
+        self.prompted = prompted
+
+    def live_pending(self):
+        """Pending entries younger than PENDING_TTL_SECONDS."""
+        cutoff = self.now() - PENDING_TTL_SECONDS
+        return {sid: entry for sid, entry in self.pending.items() if entry[1] > cutoff}
+
+    def peek_pending(self, steam_id):
+        """Returns the player's pending code without removing it, or None
+        when there is none or it expired. Expired entries are dropped."""
+        self.pending = self.live_pending()
+        entry = self.pending.get(steam_id)
+        return entry[0] if entry else None
+
+    def settle_pending(self, steam_id, code):
+        """Drops the player's pending join sign-in if it is for this code."""
+        self.pending = {
+            sid: entry for sid, entry in self.pending.items()
+            if not (sid == steam_id and entry[0] == code)
+        }
 
     @staticmethod
     def normalize_code(raw_code):
@@ -190,7 +325,8 @@ class claim(minqlx.Plugin):
         recent = {sid: stamps for sid, stamps in recent.items() if stamps}
 
         mine = recent.get(steam_id, ())
-        allowed = len(mine) < RATE_LIMIT_ATTEMPTS
+        total = sum(len(stamps) for stamps in recent.values())
+        allowed = len(mine) < RATE_LIMIT_ATTEMPTS and total < GLOBAL_RATE_LIMIT_ATTEMPTS
         if allowed:
             recent = {**recent, steam_id: mine + (now,)}
 
@@ -210,8 +346,8 @@ class claim(minqlx.Plugin):
         self.post_claim(player, host, secret, code)
 
     def post_claim(self, player, host, secret, code):
-        """POSTs the claim and tells the player the outcome. Never logs the
-        secret or the code."""
+        """POSTs the claim (on the minqlx thread) and hands the outcome to
+        the main thread. Never logs the secret or the code."""
         url = f"{host}{CLAIM_PATH}"
         steam_id = player.steam_id
         payload = {"code": code, "steam_id": str(steam_id), "name": player.clean_name}
@@ -221,7 +357,7 @@ class claim(minqlx.Plugin):
                                      timeout=REQUEST_TIMEOUT)
         except requests.RequestException as e:
             self.logger.warning(f"claim: POST {url} for {steam_id} failed: {type(e).__name__}")
-            player.tell(MSG_UNAVAILABLE)
+            self.deliver(steam_id, code, MSG_UNAVAILABLE, False)
             return
 
         status = response.status_code
@@ -229,12 +365,24 @@ class claim(minqlx.Plugin):
         if message is None:
             hint = " (check qlx_qloveClaimSecret)" if status == 401 else ""
             self.logger.warning(f"claim: POST {url} for {steam_id} returned {status}{hint}")
-            player.tell(MSG_UNAVAILABLE)
-            return
+            message = MSG_UNAVAILABLE
 
         if status == 200:
             self.logger.info(f"claim: {steam_id} signed in on the website")
-        self.tell_lines(player, message)
+        self.deliver(steam_id, code, message, status in FINAL_STATUSES)
+
+    @minqlx.next_frame
+    def deliver(self, steam_id, code, message, final):
+        """Main thread: settles the pending join sign-in on a final answer
+        and tells the player, if they are still on the server."""
+        try:
+            if final:
+                self.settle_pending(steam_id, code)
+            player = self.player(steam_id)
+            if player is not None:
+                self.tell_lines(player, message)
+        except Exception:
+            minqlx.log_exception(self)
 
     @staticmethod
     def tell_lines(player, message):
