@@ -10,18 +10,26 @@
 # (\!claim CODE). Quake Live has no private message path to the server, so
 # there is no "tell" variant.
 #
-#   Join and sign in     (website button, then !yes in game)
+#   Join and sign in     (website button; automatic, or !yes in game)
 #
 # The website can also offer a Steam link of the form
 #   steam://run/282440//+password CODE +connect ip:port
 # The client then sends "password CODE" in its userinfo (our servers have
 # no g_password, so it does nothing for access) and minqlx exposes it as
-# player.cvars["password"]. When such a player has loaded, the plugin asks
-# them privately to type !yes; only then is the code claimed, through the
-# exact same path as "!claim CODE". It is never claimed automatically: a
-# link carrying someone else's code would otherwise sign THEIR browser in
-# as this player. The password stays set for the whole client session, so
-# each (steam_id, code) pair is prompted at most once per server process.
+# player.cvars["password"]. When such a player has loaded, the plugin first
+# tries an automatic claim bound to the player's IP ({auto: true, ip}): the
+# API only accepts it when the browser that created the code had the same
+# IP, so a link carrying someone else's code cannot sign THEIR browser in
+# as this player. Outcomes:
+#   200                    -> signed in, the player is told privately.
+#   409 ip_mismatch        -> fall back to the !yes prompt.
+#   404, 409 (other), 422  -> silent: a stale code from an earlier session.
+#   429, 5xx, network, no IP, rate limited, no secret -> the !yes prompt.
+# With the prompt the player types !yes, which claims the code through the
+# exact same (non-automatic) path as "!claim CODE". The password stays set
+# for the whole client session, so each (steam_id, code) pair is handled
+# at most once per connection; codes that were signed in or turned out
+# stale are remembered across reconnects and never tried again.
 # A prompt expires after 10 minutes or when the player disconnects. A
 # disconnect also forgets the player's prompted pairs (map changes do not
 # fire player_disconnect), so rejoining with the same code prompts again.
@@ -64,7 +72,7 @@ from collections import OrderedDict
 import minqlx
 import requests
 
-VERSION = "v1.1"
+VERSION = "v1.2"
 
 CLAIM_PATH = "/api/v1/auth/game_login/claim"
 SECRET_HEADER = "X-Game-Claim-Secret"
@@ -78,6 +86,7 @@ YES_COMMAND_NAME = "yes"
 PASSWORD_CVAR = "password"
 PENDING_TTL_SECONDS = 10 * 60
 PROMPTED_MAX = 1000
+IP_MISMATCH_ERROR = "ip_mismatch"
 
 RATE_LIMIT_ATTEMPTS = 5
 RATE_LIMIT_WINDOW_SECONDS = 60
@@ -116,6 +125,8 @@ MSG_JOIN_PROMPT = (
     "^1Never for links from other people.^7",
 )
 MSG_JOIN_CENTER = "^3Website sign-in:^7 type ^2!yes^7 in chat to confirm"
+MSG_AUTO_SUCCESS_NAME = "^2Signed in on the website^7 as {name}^7."
+MSG_AUTO_SUCCESS_WARNING = f"^7Only use ^6Join and sign in^7 on ^5{SITE}^7 yourself."
 MSG_NOTHING_TO_CONFIRM = (
     "^7Nothing to confirm.",
     "^7To sign in on the website, get a code there and type ^6!claim CODE^7.",
@@ -147,6 +158,9 @@ class claim(minqlx.Plugin):
         self.pending = {}
         # (steam_id, code) pairs already prompted, oldest first, at most PROMPTED_MAX.
         self.prompted = OrderedDict()
+        # (steam_id, code) pairs signed in or found stale by an automatic
+        # claim; kept across reconnects, at most PROMPTED_MAX.
+        self.used = OrderedDict()
 
         self.add_command(COMMAND_NAME, self.cmd_claim, permission=0, client_cmd_perm=0,
                          priority=minqlx.PRI_HIGHEST, usage="<CODE>")
@@ -249,8 +263,9 @@ class claim(minqlx.Plugin):
         self.submit(player, host, secret, code)
 
     def prompt_join_sign_in(self, player):
-        """Asks the player to confirm with !yes when they joined with a code
-        in their password cvar. Each (steam_id, code) pair is asked once."""
+        """Handles a player who joined with a code in their password cvar:
+        automatic IP-bound claim first, the !yes prompt as fallback. Each
+        (steam_id, code) pair is handled once."""
         if self.is_bot(player):
             return
 
@@ -260,21 +275,52 @@ class claim(minqlx.Plugin):
             return
 
         key = (player.steam_id, code)
-        if key in self.prompted:
+        if key in self.prompted or key in self.used:
             return
 
         self.remember_prompted(key)
+        self.try_auto_claim(player, code)
+
+    def try_auto_claim(self, player, code):
+        """Starts the IP-bound automatic claim, or shows the !yes prompt
+        when it can't be tried (no IP, rate limited, not set up)."""
+        ip = self.player_ip(player)
+        secret = self.get_cvar("qlx_qloveClaimSecret") or ""
+        if not ip or not secret or not self.allow_attempt(player.steam_id):
+            self.show_prompt(player, code)
+            return
+
+        host = (self.get_cvar("qlx_qloveLeaderboardsHost") or "").rstrip("/")
+        self.submit_auto(player, host, secret, code, ip)
+
+    def show_prompt(self, player, code):
         self.pending = {**self.live_pending(), player.steam_id: (code, self.now())}
         self.logger.debug(f"claim: join sign-in prompt for {player.steam_id}")
         self.tell_lines(player, MSG_JOIN_PROMPT)
         player.center_print(MSG_JOIN_CENTER)
 
+    @staticmethod
+    def player_ip(player):
+        """The player's IP without a port, or "" when unknown."""
+        ip = getattr(player, "ip", "") or ""
+        if not isinstance(ip, str):
+            return ""
+        return ip.strip().split(":")[0]
+
     def remember_prompted(self, key):
-        prompted = OrderedDict(self.prompted)
-        prompted[key] = None
-        while len(prompted) > PROMPTED_MAX:
-            prompted.popitem(last=False)
-        self.prompted = prompted
+        self.prompted = self.bounded_add(self.prompted, key)
+
+    def remember_used(self, key):
+        self.used = self.bounded_add(self.used, key)
+
+    @staticmethod
+    def bounded_add(pairs, key):
+        """A copy of pairs with key added, keeping the newest PROMPTED_MAX."""
+        updated = OrderedDict(pairs)
+        updated[key] = None
+        while len(updated) > PROMPTED_MAX:
+            updated.popitem(last=False)
+        return updated
 
     def live_pending(self):
         """Pending entries younger than PENDING_TTL_SECONDS."""
@@ -381,6 +427,70 @@ class claim(minqlx.Plugin):
             player = self.player(steam_id)
             if player is not None:
                 self.tell_lines(player, message)
+        except Exception:
+            minqlx.log_exception(self)
+
+    @minqlx.thread
+    def submit_auto(self, player, host, secret, code, ip):
+        self.post_auto_claim(player, host, secret, code, ip)
+
+    def post_auto_claim(self, player, host, secret, code, ip):
+        """POSTs the IP-bound automatic claim (on the minqlx thread) and
+        hands the outcome ("signed_in", "prompt" or "stale") to the main
+        thread. Never logs the secret, the code or the IP."""
+        url = f"{host}{CLAIM_PATH}"
+        steam_id = player.steam_id
+        payload = {"code": code, "steam_id": str(steam_id), "name": player.clean_name,
+                   "auto": True, "ip": ip}
+
+        try:
+            response = requests.post(url, json=payload, headers={SECRET_HEADER: secret},
+                                     timeout=REQUEST_TIMEOUT)
+        except requests.RequestException as e:
+            self.logger.warning(f"claim: auto POST {url} for {steam_id} failed: {type(e).__name__}")
+            self.deliver_auto(steam_id, code, "prompt")
+            return
+
+        outcome = self.auto_outcome(response)
+        if outcome == "signed_in":
+            self.logger.info(f"claim: {steam_id} signed in on the website (auto)")
+        elif outcome == "prompt" and response.status_code != 409:
+            hint = " (check qlx_qloveClaimSecret)" if response.status_code == 401 else ""
+            self.logger.warning(f"claim: auto POST {url} for {steam_id} returned {response.status_code}{hint}")
+        self.deliver_auto(steam_id, code, outcome)
+
+    @staticmethod
+    def auto_outcome(response):
+        status = response.status_code
+        if status == 200:
+            return "signed_in"
+        if status in (404, 422):
+            return "stale"
+        if status == 409:
+            try:
+                error = (response.json() or {}).get("error")
+            except (ValueError, AttributeError):
+                error = None
+            # Unreadable 409: prompt, so the player can still confirm.
+            return "stale" if error and error != IP_MISMATCH_ERROR else "prompt"
+        return "prompt"
+
+    @minqlx.next_frame
+    def deliver_auto(self, steam_id, code, outcome):
+        """Main thread: acts on the automatic claim's outcome for whoever has
+        this Steam ID now, if they are still on the server."""
+        try:
+            if outcome in ("signed_in", "stale"):
+                self.remember_used((steam_id, code))
+                self.settle_pending(steam_id, code)
+            player = self.player(steam_id)
+            if player is None:
+                return
+            if outcome == "signed_in":
+                self.tell_lines(player, (MSG_AUTO_SUCCESS_NAME.format(name=player.clean_name),
+                                         MSG_AUTO_SUCCESS_WARNING))
+            elif outcome == "prompt":
+                self.show_prompt(player, code)
         except Exception:
             minqlx.log_exception(self)
 

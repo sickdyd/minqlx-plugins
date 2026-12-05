@@ -745,6 +745,221 @@ class TestClaim(unittest.TestCase):
         self.plugin.cmd_claim(players[-1], ["!claim", VALID_CODE], minqlx.CHAT_CHANNEL)
         verify(self.plugin, times=claim_module.GLOBAL_RATE_LIMIT_ATTEMPTS + 1).submit(any_, any_, any_, any_)
 
+    # --- automatic IP-bound claim on load ----------------------------------
+
+    PLAYER_IP = "203.0.113.7"
+
+    def auto_player(self, ip=PLAYER_IP + ":27960"):
+        player = self.joined_player(VALID_CODE)
+        player.ip = ip
+        return player
+
+    def stub_auto_post(self, status_code, body=None):
+        response = fake_response(status_code)
+        when(response).json().thenReturn(body or {})
+        when(requests).post(any_, json=any_, headers=any_, timeout=any_).thenReturn(response)
+
+    def load_with_auto(self, player):
+        """Loads the player with submit_auto running synchronously, then runs
+        the main-thread reply."""
+        when(self.plugin).submit_auto(any_, any_, any_, any_, any_).thenAnswer(self.plugin.post_auto_claim)
+        when(self.plugin.logger).warning(any_).thenReturn(None)
+        self.plugin.handle_player_loaded(player)
+        self.run_frame()
+
+    def assert_prompted(self, player):
+        for line in claim_module.MSG_JOIN_PROMPT:
+            assert_player_was_told(player, line)
+        verify(player).center_print(claim_module.MSG_JOIN_CENTER)
+        self.assertEqual(self.plugin.peek_pending(player.steam_id), VALID_CODE)
+
+    def test_auto_payload_has_auto_flag_and_ip_without_port(self):
+        player = self.auto_player()
+        self.stub_auto_post(200)
+
+        self.load_with_auto(player)
+
+        verify(requests).post(
+            HOST + "/api/v1/auth/game_login/claim",
+            json={"code": VALID_CODE, "steam_id": str(HUMAN_STEAM_ID), "name": "Joiner",
+                  "auto": True, "ip": self.PLAYER_IP},
+            headers={"X-Game-Claim-Secret": SECRET},
+            timeout=5,
+        )
+
+    def test_auto_success_signs_in_without_a_prompt(self):
+        player = self.auto_player()
+        self.stub_auto_post(200)
+
+        self.load_with_auto(player)
+
+        assert_player_was_told(player, "^2Signed in on the website^7 as Joiner^7.")
+        assert_player_was_told(player, "^7Only use ^6Join and sign in^7 on ^5voxac10.netlify.app^7 yourself.")
+        assert_player_was_told(player, claim_module.MSG_JOIN_PROMPT[0], times=0)
+        verify(player, times=0).center_print(any_)
+        self.assertEqual(self.plugin.pending, {})
+        self.assertIn((HUMAN_STEAM_ID, VALID_CODE), self.plugin.used)
+
+    def test_auto_success_is_not_retried_after_reconnect(self):
+        player = self.auto_player()
+        self.stub_auto_post(200)
+        self.load_with_auto(player)
+
+        self.plugin.handle_player_disconnect(player, "disconnected")
+        self.load_with_auto(player)
+
+        verify(requests, times=1).post(any_, json=any_, headers=any_, timeout=any_)
+
+    def test_auto_reply_waits_for_the_next_frame_and_needs_the_player(self):
+        player = self.auto_player()
+        self.stub_auto_post(200)
+        when(self.plugin).submit_auto(any_, any_, any_, any_, any_).thenAnswer(self.plugin.post_auto_claim)
+
+        self.plugin.handle_player_loaded(player)
+        verify(player, times=0).tell(any_)
+        self.disconnect_all()
+        self.run_frame()
+
+        verify(player, times=0).tell(any_)
+        self.assertIn((HUMAN_STEAM_ID, VALID_CODE), self.plugin.used)
+
+    def test_ip_mismatch_falls_back_to_prompt_then_yes_claims_without_auto(self):
+        player = self.auto_player()
+        self.stub_auto_post(409, {"error": "ip_mismatch"})
+
+        self.load_with_auto(player)
+
+        self.assert_prompted(player)
+        self.assertNotIn((HUMAN_STEAM_ID, VALID_CODE), self.plugin.used)
+
+        when(self.plugin).submit(any_, any_, any_, any_).thenAnswer(self.plugin.post_claim)
+        self.stub_post(200)
+        self.plugin.cmd_yes(player, ["!yes"], minqlx.CHAT_CHANNEL)
+        self.run_frame()
+
+        verify(requests).post(
+            HOST + "/api/v1/auth/game_login/claim",
+            json={"code": VALID_CODE, "steam_id": str(HUMAN_STEAM_ID), "name": "Joiner"},
+            headers={"X-Game-Claim-Secret": SECRET},
+            timeout=5,
+        )
+        assert_player_was_told(player, claim_module.MSG_SUCCESS[0])
+        self.assertEqual(self.plugin.pending, {})
+
+    def test_stale_codes_are_silent_and_marked_used(self):
+        cases = ((404, {"error": "unknown"}), (409, {"error": "code already claimed"}), (422, {}))
+        for status_code, body in cases:
+            self.plugin.used = claim_module.OrderedDict()
+            self.plugin.prompted = claim_module.OrderedDict()
+            player = self.auto_player()
+            self.stub_auto_post(status_code, body)
+
+            self.load_with_auto(player)
+
+            verify(player, times=0).tell(any_)
+            verify(player, times=0).center_print(any_)
+            self.assertEqual(self.plugin.pending, {}, status_code)
+            self.assertIn((HUMAN_STEAM_ID, VALID_CODE), self.plugin.used, status_code)
+
+    def test_transient_failures_fall_back_to_prompt(self):
+        for status_code in (429, 500, 503, 401):
+            self.plugin.pending = {}
+            self.plugin.prompted = claim_module.OrderedDict()
+            player = self.auto_player()
+            self.stub_auto_post(status_code)
+
+            self.load_with_auto(player)
+
+            self.assert_prompted(player)
+
+    def test_unreadable_409_falls_back_to_prompt(self):
+        player = self.auto_player()
+        response = fake_response(409)
+        when(response).json().thenRaise(ValueError("not json"))
+        when(requests).post(any_, json=any_, headers=any_, timeout=any_).thenReturn(response)
+
+        self.load_with_auto(player)
+
+        self.assert_prompted(player)
+
+    def test_network_error_falls_back_to_prompt(self):
+        player = self.auto_player()
+        when(requests).post(any_, json=any_, headers=any_, timeout=any_).thenRaise(requests.Timeout("slow"))
+
+        self.load_with_auto(player)
+
+        self.assert_prompted(player)
+
+    def test_no_ip_goes_straight_to_prompt(self):
+        for ip in (None, "", "   "):
+            self.plugin.pending = {}
+            self.plugin.prompted = claim_module.OrderedDict()
+            player = self.auto_player(ip=ip)
+            when(self.plugin).submit_auto(any_, any_, any_, any_, any_).thenReturn(None)
+
+            self.plugin.handle_player_loaded(player)
+
+            verify(self.plugin, times=0).submit_auto(any_, any_, any_, any_, any_)
+            self.assert_prompted(player)
+
+    def test_empty_secret_goes_straight_to_prompt(self):
+        setup_cvars({"qlx_qloveClaimSecret": ""})
+        player = self.auto_player()
+        when(self.plugin).submit_auto(any_, any_, any_, any_, any_).thenReturn(None)
+
+        self.plugin.handle_player_loaded(player)
+
+        verify(self.plugin, times=0).submit_auto(any_, any_, any_, any_, any_)
+        self.assert_prompted(player)
+
+    def test_auto_uses_the_rate_limit_and_falls_back_to_prompt(self):
+        player = self.auto_player()
+        self.stub_submit()
+        for _ in range(claim_module.RATE_LIMIT_ATTEMPTS):
+            self.plugin.cmd_claim(player, ["!claim", "bad"], minqlx.CHAT_CHANNEL)
+        when(self.plugin).submit_auto(any_, any_, any_, any_, any_).thenReturn(None)
+
+        self.plugin.handle_player_loaded(player)
+
+        verify(self.plugin, times=0).submit_auto(any_, any_, any_, any_, any_)
+        self.assert_prompted(player)
+
+    def test_auto_attempt_counts_towards_the_rate_limit(self):
+        player = self.auto_player()
+        when(self.plugin).submit_auto(any_, any_, any_, any_, any_).thenReturn(None)
+
+        self.plugin.handle_player_loaded(player)
+
+        self.assertEqual(len(self.plugin.attempts[HUMAN_STEAM_ID]), 1)
+        verify(self.plugin).submit_auto(player, HOST, SECRET, VALID_CODE, self.PLAYER_IP)
+
+    def test_auto_logs_never_contain_the_code_or_ip(self):
+        messages = []
+        for status_code in (200, 503):
+            self.plugin.prompted = claim_module.OrderedDict()
+            self.plugin.used = claim_module.OrderedDict()
+            player = self.auto_player()
+            self.stub_auto_post(status_code)
+            when(self.plugin).submit_auto(any_, any_, any_, any_, any_).thenAnswer(self.plugin.post_auto_claim)
+            for level in ("debug", "info", "warning"):
+                when2(getattr(self.plugin.logger, level), any_).thenAnswer(lambda m: messages.append(m))
+            self.plugin.handle_player_loaded(player)
+            self.run_frame()
+        when(requests).post(any_, json=any_, headers=any_, timeout=any_).thenRaise(requests.ConnectionError("x"))
+        self.plugin.post_auto_claim(self.auto_player(), HOST, SECRET, VALID_CODE, self.PLAYER_IP)
+
+        self.assertTrue(messages)
+        for message in messages:
+            self.assertNotIn(VALID_CODE, message)
+            self.assertNotIn(self.PLAYER_IP, message)
+            self.assertNotIn(SECRET, message)
+
+    def test_auto_messages_fit_the_chat_width(self):
+        long_name = "N" * 30
+        for line in (claim_module.MSG_AUTO_SUCCESS_NAME.format(name=long_name),
+                     claim_module.MSG_AUTO_SUCCESS_WARNING):
+            self.assertLessEqual(len(re.sub(r"\^[0-9]", "", line)), 80, line)
+
     def test_load_errors_are_logged_not_raised(self):
         player = self.joined_player(VALID_CODE)
         when(self.plugin).prompt_join_sign_in(any_).thenRaise(RuntimeError("boom"))
