@@ -30,6 +30,9 @@
 # for the whole client session, so each (steam_id, code) pair is handled
 # at most once per connection; codes that were signed in or turned out
 # stale are remembered across reconnects and never tried again.
+# The join messages (prompt and automatic sign-in confirmation) are shown
+# JOIN_MESSAGE_DELAY_SECONDS after they are ready, after the message of the
+# day, to whoever has the Steam ID by then.
 # A prompt expires after 10 minutes or when the player disconnects. A
 # disconnect also forgets the player's prompted pairs (map changes do not
 # fire player_disconnect), so rejoining with the same code prompts again.
@@ -72,7 +75,7 @@ from collections import OrderedDict
 import minqlx
 import requests
 
-VERSION = "v1.2"
+VERSION = "v1.3"
 
 CLAIM_PATH = "/api/v1/auth/game_login/claim"
 SECRET_HEADER = "X-Game-Claim-Secret"
@@ -85,6 +88,11 @@ CODE_PATTERN = re.compile(r"^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{6}$")
 YES_COMMAND_NAME = "yes"
 PASSWORD_CVAR = "password"
 PENDING_TTL_SECONDS = 10 * 60
+# The join sign-in messages (the !yes prompt, the automatic sign-in confirmation)
+# wait this long, so they show after the message of the day (motd.py tells it 2 s
+# after the player loaded) instead of being buried under it. Signing in and !yes
+# themselves are not delayed.
+JOIN_MESSAGE_DELAY_SECONDS = 4
 PROMPTED_MAX = 1000
 IP_MISMATCH_ERROR = "ip_mismatch"
 
@@ -296,8 +304,27 @@ class claim(minqlx.Plugin):
     def show_prompt(self, player, code):
         self.pending = {**self.live_pending(), player.steam_id: (code, self.now())}
         self.logger.debug(f"claim: join sign-in prompt for {player.steam_id}")
-        self.tell_lines(player, MSG_JOIN_PROMPT)
-        player.center_print(MSG_JOIN_CENTER)
+        self.tell_join(player.steam_id, MSG_JOIN_PROMPT, MSG_JOIN_CENTER, needs_pending=True)
+
+    @minqlx.delay(JOIN_MESSAGE_DELAY_SECONDS)
+    def tell_join(self, steam_id, lines, center=None, needs_pending=False):
+        """Main thread, after the message of the day: tells a join sign-in
+        message to whoever has this Steam ID now, if they are still here.
+        needs_pending (the !yes prompt): only if there is still something to
+        confirm (not after a disconnect, or once the code was settled). The
+        sign-in confirmation goes to whoever has the Steam ID: it is true for
+        that account whichever session reads it."""
+        try:
+            if needs_pending and self.peek_pending(steam_id) is None:
+                return
+            player = self.player(steam_id)
+            if player is None:
+                return
+            self.tell_lines(player, lines)
+            if center:
+                player.center_print(center)
+        except Exception:
+            minqlx.log_exception(self)
 
     @staticmethod
     def player_ip(player):
@@ -487,8 +514,8 @@ class claim(minqlx.Plugin):
             if player is None:
                 return
             if outcome == "signed_in":
-                self.tell_lines(player, (MSG_AUTO_SUCCESS_NAME.format(name=player.clean_name),
-                                         MSG_AUTO_SUCCESS_WARNING))
+                self.tell_join(steam_id, (MSG_AUTO_SUCCESS_NAME.format(name=player.clean_name),
+                                          MSG_AUTO_SUCCESS_WARNING))
             elif outcome == "prompt":
                 self.show_prompt(player, code)
         except Exception:

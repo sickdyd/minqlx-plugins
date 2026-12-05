@@ -44,6 +44,10 @@ class TestClaim(unittest.TestCase):
         when(self.plugin).now().thenAnswer(lambda: self.now)
         when(self.plugin).is_vote_active().thenReturn(False)
         minqlx.next_frame_tasks.clear()
+        # minqlx.delay runs right away here; the delay itself is checked in TestJoinMessageDelay.
+        # (minqlx.delay calls frame_tasks.enter(time, priority, func, args, kwargs) positionally.)
+        when(minqlx.frame_tasks).enter(any_, any_, any_, any_, any_).thenAnswer(
+            lambda _time, _priority, func, args, kwargs: func(*args, **kwargs))
         self.connected = {}
         self.connect(self.player)
 
@@ -977,3 +981,96 @@ class TestClaim(unittest.TestCase):
         self.player = fake_player(HUMAN_STEAM_ID, "Player", "red", id=3)
         when(self.player).tell(any_).thenReturn(None)
         self.connect(self.player)
+
+
+class TestJoinMessageDelay(TestClaim):
+    """The join sign-in messages wait JOIN_MESSAGE_DELAY_SECONDS, so they show after the
+    message of the day (motd.py tells it 2 s after the player loaded) instead of under it."""
+
+    def setUp(self):
+        super().setUp()
+        self.scheduled = []
+        when(minqlx.frame_tasks).enter(any_, any_, any_, any_, any_).thenAnswer(
+            lambda time, _priority, func, args, kwargs: self.scheduled.append((time, func, args, kwargs)))
+
+    def run_scheduled(self):
+        while self.scheduled:
+            _time, func, args, kwargs = self.scheduled.pop(0)
+            func(*args, **kwargs)
+
+    def test_delay_is_after_the_motd(self):
+        self.assertGreater(claim_module.JOIN_MESSAGE_DELAY_SECONDS, 2)
+
+    def test_prompt_waits_but_yes_works_at_once(self):
+        player = self.joined_player(VALID_CODE)
+
+        self.plugin.handle_player_loaded(player)
+
+        verify(player, times=0).tell(any_)
+        verify(player, times=0).center_print(any_)
+        self.assertEqual([t[0] for t in self.scheduled], [claim_module.JOIN_MESSAGE_DELAY_SECONDS])
+        self.assertEqual(self.plugin.pending, {HUMAN_STEAM_ID: (VALID_CODE, self.now)})
+        self.run_scheduled()
+        for line in claim_module.MSG_JOIN_PROMPT:
+            assert_player_was_told(player, line)
+        verify(player).center_print(claim_module.MSG_JOIN_CENTER)
+
+    def test_auto_sign_in_message_waits(self):
+        player = self.joined_player(VALID_CODE)
+
+        self.plugin.deliver_auto(HUMAN_STEAM_ID, VALID_CODE, "signed_in")   # queued for the next frame
+        self.run_frame()
+
+        verify(player, times=0).tell(any_)
+        self.assertEqual(len(self.scheduled), 1)
+        self.run_scheduled()
+        assert_player_was_told(player, claim_module.MSG_AUTO_SUCCESS_NAME.format(name=player.clean_name))
+        assert_player_was_told(player, claim_module.MSG_AUTO_SUCCESS_WARNING)
+
+    def test_nothing_told_if_the_player_left_before_the_delay(self):
+        player = self.joined_player(VALID_CODE)
+        self.plugin.handle_player_loaded(player)
+
+        self.disconnect_all()
+        self.run_scheduled()
+
+        verify(player, times=0).tell(any_)
+        verify(player, times=0).center_print(any_)
+
+    def test_no_stale_prompt_after_a_rejoin(self):
+        player = self.joined_player(VALID_CODE)
+        self.plugin.handle_player_loaded(player)
+        self.plugin.handle_player_disconnect(player, "disconnected")
+        newcomer = self.joined_player(None, name="Rejoined")   # same Steam ID, no code this time
+
+        self.run_scheduled()
+
+        verify(player, times=0).tell(any_)
+        verify(newcomer, times=0).tell(any_)
+
+    def test_no_prompt_once_the_code_was_settled(self):
+        player = self.joined_player(VALID_CODE)
+        self.plugin.handle_player_loaded(player)
+        self.plugin.settle_pending(HUMAN_STEAM_ID, VALID_CODE)   # e.g. !yes signed in before the prompt showed
+
+        self.run_scheduled()
+
+        verify(player, times=0).tell(any_)
+        verify(player, times=0).center_print(any_)
+
+    def test_sign_in_confirmation_goes_to_whoever_has_the_steam_id_then(self):
+        player = self.joined_player(VALID_CODE)
+        self.plugin.deliver_auto(HUMAN_STEAM_ID, VALID_CODE, "signed_in")
+        self.run_frame()
+        newcomer = self.joined_player(None, name="Rejoined")   # same Steam ID, new player object
+
+        self.run_scheduled()
+
+        verify(player, times=0).tell(any_)
+        assert_player_was_told(newcomer, claim_module.MSG_AUTO_SUCCESS_WARNING)
+
+
+# TestJoinMessageDelay reuses TestClaim's fixture only, not its tests.
+for _name in [n for n in vars(TestClaim) if n.startswith("test_")]:
+    if _name not in vars(TestJoinMessageDelay):
+        setattr(TestJoinMessageDelay, _name, None)
