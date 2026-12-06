@@ -2,6 +2,9 @@ from minqlx_plugin_test import (setup_plugin, setup_cvars, setup_game_in_progres
                                 connected_players, fake_player, unstub, mocked_channel,
                                 assert_channel_was_replied)
 
+import json
+import os
+import tempfile
 import unittest
 
 import minqlx
@@ -248,3 +251,87 @@ class TestTvAutoReady(unittest.TestCase):
         self.plugin.check()
 
         verify(minqlx, times=0).console_command("allready")
+
+
+class TestTvStatus(unittest.TestCase):
+    """The status file next to the stream: score, players and kills for the live page."""
+
+    def setUp(self):
+        setup_plugin()
+        self.dir = tempfile.mkdtemp()
+        self.cvars = {
+            "qlx_tvEnabled": "1", "qlx_tvBotName": "TV", "qlx_tvBotModel": "crash",
+            "qlx_tvSwitchSeconds": "8", "qlx_tvFps": "20", "qlx_tvActive": "1",
+            "bot_enable": "1", "qlx_tvAutoReady": "0",
+            "qlx_tvFile": os.path.join(self.dir, "alien.tvs"),
+        }
+        setup_cvars(self.cvars)
+        when2(minqlx.console_command, any_matcher()).thenReturn(None)
+        when2(minqlx.client_command, any_matcher(), any_matcher()).thenReturn(None)
+        when2(minqlx.console_print, any_matcher()).thenReturn(None)
+        setup_game_in_progress(mapname="tornado", red_score=3, blue_score=5)
+        self.plugin = tv()
+
+    def tearDown(self):
+        unstub()
+
+    def test_status_has_the_map_score_and_players_without_the_tv_bot(self):
+        connected_players(bot(), fake_player(HUMAN, "^1Red^7Guy", "red", id=1, score=12),
+                          fake_player(OTHER, "blue", "blue", id=2, score=4))
+
+        status = self.plugin.build_status()
+
+        self.assertEqual(status["map"], "tornado")
+        self.assertEqual(status["state"], "in_progress")
+        self.assertEqual((status["red"], status["blue"]), (3, 5))
+        self.assertEqual([p["id"] for p in status["players"]], [1, 2])
+        self.assertEqual(status["players"][0], {"id": 1, "name": "^1Red^7Guy", "team": "red", "score": 12})
+        self.assertEqual(status["tv"], 5)
+
+    def test_kills_are_kept_newest_last_and_capped(self):
+        a, b = fake_player(HUMAN, "a", "red", id=1), fake_player(OTHER, "b", "blue", id=2)
+        for _ in range(12):
+            self.plugin.handle_kill(b, a, {"MOD": "ROCKET"})
+
+        kills = self.plugin.build_status()["kills"]
+
+        self.assertEqual(len(kills), 8)
+        self.assertEqual({k: kills[-1][k] for k in ("killer", "victim", "weapon")}, {"killer": "a", "victim": "b", "weapon": "ROCKET"})
+
+    def test_a_team_switch_is_not_a_kill(self):
+        a = fake_player(HUMAN, "a", "red", id=1)
+        self.plugin.handle_kill(a, a, {"MOD": "SWITCHTEAM"})
+
+        self.assertEqual(self.plugin.build_status()["kills"], [])
+
+    def test_a_new_match_starts_with_no_round_and_no_kills(self):
+        a, b = fake_player(HUMAN, "a", "red", id=1), fake_player(OTHER, "b", "blue", id=2)
+        self.plugin.handle_round_start(5)
+        self.plugin.handle_kill(b, a, {"MOD": "ROCKET"})
+
+        self.plugin.handle_game_start({})
+
+        status = self.plugin.build_status()
+        self.assertEqual((status["round"], status["kills"]), (0, []))
+
+    def test_round_number_comes_from_round_start(self):
+        self.plugin.handle_round_start(4)
+
+        self.assertEqual(self.plugin.build_status()["round"], 4)
+
+    def test_writes_the_status_next_to_the_stream_atomically(self):
+        connected_players(bot(), fake_player(HUMAN, "p", "red", id=1))
+
+        self.plugin.write_status()
+
+        path = os.path.join(self.dir, "alien.json")
+        with open(path) as f:
+            self.assertEqual(json.load(f)["map"], "tornado")
+        self.assertEqual(os.listdir(self.dir), ["alien.json"])   # no temp file left behind
+
+    def test_no_status_without_a_stream_file(self):
+        setup_cvars({**self.cvars, "qlx_tvFile": ""})
+
+        self.plugin.write_status()
+
+        self.assertEqual(os.listdir(self.dir), [])

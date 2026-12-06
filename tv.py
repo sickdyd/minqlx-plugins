@@ -15,8 +15,14 @@
 # - set qlx_tvAutoReady "0"        "1" on a bots-only test server: start the match in warmup
 #                                  (bots never ready up); never while a human plays
 #
+# Next to the stream (qlx_tvFile with .json instead of .tvs) it writes the game's status every
+# STATUS_SECONDS for the live page: map, state, round, score, players and the last kills.
+#
 # Commands (admin): !tv [on|off|status]
 
+import collections
+import json
+import os
 import re
 import time
 
@@ -31,6 +37,9 @@ START_DELAY = 3
 RESTART_SECONDS = 15        # least time between two tv_start (each one restarts every viewer)
 SAFE_NAME = re.compile(r"^[\w.-]{1,32}$")   # what may go into the addbot command
 AUTO_READY_SECONDS = 30
+STATUS_SECONDS = 2
+KILLS_KEPT = 8
+NOT_KILLS = ("SWITCHTEAM",)   # a team switch (balancing) is reported as a death
 
 
 class tv(minqlx.Plugin):
@@ -48,6 +57,9 @@ class tv(minqlx.Plugin):
         self.adding_since = 0.0    # addbot sent, waiting for the bot to appear
         self.readied_at = 0.0      # last allready (qlx_tvAutoReady)
         self.started_at = 0.0      # last tv_start
+        self.round = 0             # current round (round_start)
+        self.kills = collections.deque(maxlen=KILLS_KEPT)
+        self.status_warned = False
         self.warned_unavailable = False
 
         self.unloaded = False
@@ -56,9 +68,12 @@ class tv(minqlx.Plugin):
         self.add_hook("player_disconnect", self.handle_player_disconnect)
         self.add_hook("team_switch", self.handle_team_switch)
         self.add_hook("kill", self.handle_kill)
+        self.add_hook("round_start", self.handle_round_start)
+        self.add_hook("game_start", self.handle_game_start)
         self.add_command("tv", self.cmd_tv, 3, usage="[on|off|status]")
 
         self.check_loop()
+        self.status_loop()
 
     def available(self):
         # qlx_tvFps is registered by tv.c (minqlx-tv); stock minqlx has no tv_start
@@ -81,6 +96,16 @@ class tv(minqlx.Plugin):
         self.streaming_id = None
         self.target_id = None
         self.started_at = 0.0
+        self.round = 0
+        self.kills.clear()
+
+    def handle_game_start(self, data):
+        # a new match on the same map: last match's round and kills don't carry over
+        self.round = 0
+        self.kills.clear()
+
+    def handle_round_start(self, round_number):
+        self.round = round_number
 
     def handle_player_disconnect(self, player, reason):
         if player.id == self.streaming_id:
@@ -98,6 +123,9 @@ class tv(minqlx.Plugin):
             bot.put("spectator")   # a teamplay plugin or a vote moved it
 
     def handle_kill(self, victim, killer, data):
+        if victim and killer and (data or {}).get("MOD") not in NOT_KILLS:
+            self.kills.append({"t": int(time.time()), "killer": killer.name, "victim": victim.name,
+                               "weapon": (data or {}).get("MOD", "")})
         if not killer or self.streaming_id is None:
             return
         if killer.id == self.target_id:
@@ -136,6 +164,54 @@ class tv(minqlx.Plugin):
             minqlx.console_print("^1tv:^7 check failed: {}\n".format(e))
         self.check_loop()
 
+    @minqlx.delay(STATUS_SECONDS)
+    def status_loop(self):
+        if self.unloaded:
+            return
+        try:
+            self.write_status()
+        except Exception as e:   # keep the loop going
+            minqlx.console_print("^1tv:^7 status failed: {}\n".format(e))
+        self.status_loop()
+
+    def status_path(self):
+        stream = self.get_cvar("qlx_tvFile") or ""
+        if not stream.endswith(".tvs"):
+            return None
+        return stream[:-len(".tvs")] + ".json"
+
+    def build_status(self):
+        game = self.game
+        bot = self.find_bot()
+        players = sorted((p for p in self.all_players() if not (bot and p.id == bot.id) and not self.is_bot_tv(p)),
+                         key=lambda p: p.id)
+        return {
+            "time": int(time.time()),
+            "map": game.map if game else "",
+            "state": game.state if game else "",
+            "round": self.round if game and game.state == "in_progress" else 0,
+            "red": game.red_score if game else 0,
+            "blue": game.blue_score if game else 0,
+            "tv": bot.id if bot else None,
+            "players": [{"id": p.id, "name": p.name, "team": p.team, "score": p.score} for p in players],
+            "kills": list(self.kills),
+        }
+
+    # written to a temp file and renamed: the API never reads half a file
+    def write_status(self):
+        path = self.status_path()
+        if not path:
+            return
+        tmp = path + ".tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump(self.build_status(), f, separators=(",", ":"))
+            os.replace(tmp, path)
+        except OSError as e:
+            if not self.status_warned:
+                self.status_warned = True
+                minqlx.console_print("^1tv:^7 can't write {}: {}\n".format(path, e))
+
     def check(self):
         if not self.get_cvar("qlx_tvEnabled", bool) or not self.available():
             return
@@ -165,7 +241,7 @@ class tv(minqlx.Plugin):
         game = self.game
         if not game or game.state != "warmup":
             return
-        playing = [p for p in self.players() if p.team in PLAYING_TEAMS]
+        playing = [p for p in self.all_players() if p.team in PLAYING_TEAMS]
         if len(playing) < 2 or any(not self.is_bot(p) for p in playing):
             return
         if time.time() - self.readied_at < AUTO_READY_SECONDS:
@@ -177,13 +253,16 @@ class tv(minqlx.Plugin):
 
     def tv_bots(self):
         name = self.get_cvar("qlx_tvBotName").lower()
-        return sorted((p for p in self.players() if self.is_bot(p) and p.clean_name.lower() == name),
+        return sorted((p for p in self.all_players() if self.is_bot(p) and p.clean_name.lower() == name),
                       key=lambda p: p.id)
+
+    def all_players(self):
+        return self.players() or []
 
     def by_id(self, client_id):
         if client_id is None:
             return None
-        return next((p for p in self.players() if p.id == client_id), None)
+        return next((p for p in self.all_players() if p.id == client_id), None)
 
     def find_bot(self):
         bots = self.tv_bots()
@@ -232,7 +311,7 @@ class tv(minqlx.Plugin):
         self.follow_someone()
 
     def follow_someone(self):
-        playing = [p for p in self.players() if p.team in PLAYING_TEAMS and not self.is_bot_tv(p)]
+        playing = [p for p in self.all_players() if p.team in PLAYING_TEAMS and not self.is_bot_tv(p)]
         if not playing:
             self.target_id = None
             return
