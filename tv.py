@@ -42,6 +42,14 @@ KILLS_KEPT = 8
 NOT_KILLS = ("SWITCHTEAM",)   # a team switch (balancing) is reported as a death
 
 
+
+def model_of(player):
+    """The player's model ("sarge/blue"), "" when their userinfo can't be read."""
+    try:
+        return str(player.model or "")
+    except (KeyError, ValueError, AttributeError, TypeError):
+        return ""
+
 class tv(minqlx.Plugin):
     def __init__(self):
         super().__init__()
@@ -194,7 +202,8 @@ class tv(minqlx.Plugin):
             "blue": game.blue_score if game else 0,
             "tv": bot.id if bot else None,
             "follow": self.target_id,   # whom the TV bot follows (the page's "Director")
-            "players": [{"id": p.id, "name": p.name, "team": p.team, "score": p.score} for p in players],
+            "players": [{"id": p.id, "name": p.name, "team": p.team, "score": p.score,
+                         "steam_id": str(p.steam_id), "model": model_of(p)} for p in players],
             "kills": list(self.kills),
         }
 

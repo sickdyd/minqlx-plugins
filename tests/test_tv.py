@@ -11,7 +11,7 @@ import minqlx
 from mockito import when2, verify
 from mockito.matchers import any as any_matcher
 
-from tv import tv, BOT_STEAM_ID_BASE
+from tv import model_of, tv, BOT_STEAM_ID_BASE
 
 HUMAN = 76561197998172344
 OTHER = 76561198000000001
@@ -275,9 +275,18 @@ class TestTvStatus(unittest.TestCase):
     def tearDown(self):
         unstub()
 
+    def test_a_player_whose_model_cannot_be_read_has_none(self):
+        class NoUserinfo:
+            @property
+            def model(self):
+                raise KeyError("model")
+
+        self.assertEqual(model_of(NoUserinfo()), "")
+
     def test_status_has_the_map_score_and_players_without_the_tv_bot(self):
-        connected_players(bot(), fake_player(HUMAN, "^1Red^7Guy", "red", id=1, score=12),
-                          fake_player(OTHER, "blue", "blue", id=2, score=4))
+        red_guy = fake_player(HUMAN, "^1Red^7Guy", "red", id=1, score=12)
+        red_guy.model = "sarge/blue"
+        connected_players(bot(), red_guy, fake_player(OTHER, "blue", "blue", id=2, score=4))
 
         status = self.plugin.build_status()
 
@@ -285,7 +294,9 @@ class TestTvStatus(unittest.TestCase):
         self.assertEqual(status["state"], "in_progress")
         self.assertEqual((status["red"], status["blue"]), (3, 5))
         self.assertEqual([p["id"] for p in status["players"]], [1, 2])
-        self.assertEqual(status["players"][0], {"id": 1, "name": "^1Red^7Guy", "team": "red", "score": 12})
+        self.assertEqual(status["players"][0],
+                         {"id": 1, "name": "^1Red^7Guy", "team": "red", "score": 12,
+                          "steam_id": str(HUMAN), "model": "sarge/blue"})
         self.assertEqual(status["tv"], 5)
         self.assertIsNone(status["follow"])
 
