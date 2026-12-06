@@ -193,6 +193,7 @@ class tv(minqlx.Plugin):
             "red": game.red_score if game else 0,
             "blue": game.blue_score if game else 0,
             "tv": bot.id if bot else None,
+            "follow": self.target_id,   # whom the TV bot follows (the page's "Director")
             "players": [{"id": p.id, "name": p.name, "team": p.team, "score": p.score} for p in players],
             "kills": list(self.kills),
         }

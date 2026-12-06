@@ -287,6 +287,13 @@ class TestTvStatus(unittest.TestCase):
         self.assertEqual([p["id"] for p in status["players"]], [1, 2])
         self.assertEqual(status["players"][0], {"id": 1, "name": "^1Red^7Guy", "team": "red", "score": 12})
         self.assertEqual(status["tv"], 5)
+        self.assertIsNone(status["follow"])
+
+    def test_status_says_whom_the_tv_bot_follows(self):
+        connected_players(bot(), fake_player(HUMAN, "leader", "red", id=1, score=12))
+        self.plugin.check()   # starts the stream and follows the top scorer
+
+        self.assertEqual(self.plugin.build_status()["follow"], 1)
 
     def test_kills_are_kept_newest_last_and_capped(self):
         a, b = fake_player(HUMAN, "a", "red", id=1), fake_player(OTHER, "b", "blue", id=2)
