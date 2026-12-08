@@ -10,12 +10,14 @@ sys.path.append(PATH + "/minqlx-plugin-tests/src/unittest/python")
 from .test_balance import TestBalance
 from .test_claim import TestClaim
 from .test_votedelay import TestVotedelay
+from .test_webchat import TestWebchat
 
 def suite():
     r = unittest.TestSuite()
     r.addTest(TestBalance())
     r.addTest(TestClaim())
     r.addTest(TestVotedelay())
+    r.addTest(TestWebchat())
     return r
 
 
