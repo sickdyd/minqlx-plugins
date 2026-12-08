@@ -42,6 +42,14 @@
 # away ("unfair teams noticed"), but the switching itself waits for the next
 # countdown: moving somebody mid round is the sudden change people object to.
 #
+# The autobalance does exactly what the stock !teens does, so the two never
+# disagree: ONE swap per round (one red player for one blue player, the pair
+# !teens would suggest), and only when it closes the rating gap by at least
+# qlx_balanceMinimumSuggestionDiff. If the teams are still lopsided after that,
+# the next round gets the next swap. When players agree to a !teens swap with
+# !a, that swap is the round's swap: the autobalance stands down for the round
+# and forgets the promise it made about the teams as they were before it.
+#
 # During a match the ratings alone are not enough to justify moving anyone. The
 # scoreline has to agree: the game must be genuinely one sided (gap of at
 # least qlx_teamplay_score_gap) AND the team the ratings favour must be the one
@@ -136,6 +144,9 @@ class teamplay(minqlx.Plugin):
         # last balance verdict announced, so the same line is not repeated every
         # round: "fair", "unfair", "uneven" or "balancing"
         self.balance_state = None
+        # who was on which team when the ratings were asked for, so a swap is
+        # never made on an answer about teams that have changed since
+        self.balance_roster = None
 
         # Admin toggle, because ALIEN has no rcon: without this the only way
         # to stop the kicking there is a restart, which drops everybody.
@@ -224,10 +235,15 @@ class teamplay(minqlx.Plugin):
         # round where nothing was ever announced.
         self.announced_move = False
 
+        # Read now, not a frame later: balance.py executes an agreed !teens swap
+        # in the next frame, before ours runs (it is loaded first), and that
+        # resets the very flags we would be looking at.
+        teens_swap = self.teens_swap_agreed(self.balance_plugin())
+
         # Warn straight away, so the spectators have the whole countdown to act,
         # and do any pending balancing now rather than at the last second.
         self.review_spectators_next_frame()
-        self.review_balance_next_frame()
+        self.review_balance_next_frame(teens_swap)
 
         # Kick and bench only at the very end of the countdown. Anyone who joins
         # in the meantime saves themselves and evens the teams, so neither
@@ -742,23 +758,56 @@ class teamplay(minqlx.Plugin):
             # answered, so this is checked here and not only by the caller.
             return "unknown"
 
-        # Owned by balance.py, so it can be absent if that plugin has not
-        # initialised yet. get_cvar would raise on None rather than return it,
-        # and this runs inside a ratings callback where a raise is invisible.
-        try:
-            threshold = self.get_cvar("qlx_balanceMinimumSuggestionDiff", int)
-        except (TypeError, ValueError):
-            threshold = 0
-        if threshold is None:
-            threshold = 0
         try:
             switch = balance.suggest_switch(teams, self.game.type_short)
         except KeyError:
             return "unknown"  # somebody has no rating cached yet
 
-        if switch and switch[1] >= threshold:
+        if self.swap_worth_making(switch):
             return "fixable"
         return "fair"
+
+    def suggestion_threshold(self):
+        """The smallest gain a swap must make, the same one !teens uses."""
+        # Owned by balance.py, so it can be absent if that plugin has not
+        # initialised yet. get_cvar would raise on None rather than return it,
+        # and this runs inside a ratings callback where a raise is invisible.
+        try:
+            threshold = self.get_cvar("qlx_balanceMinimumSuggestionDiff", float)
+        except (TypeError, ValueError):
+            threshold = 0
+        if threshold is None:
+            threshold = 0
+        return threshold
+
+    def swap_worth_making(self, switch):
+        """True when balance.suggest_switch's answer clears the !teens bar."""
+        return bool(switch) and switch[1] >= self.suggestion_threshold()
+
+    def teens_swap_agreed(self, balance):
+        """True when both players named by !teens have typed !a.
+
+        Reads balance.py's own suggestion state. Those are internals of the
+        stock plugin, so anything unexpected counts as "no swap agreed" and the
+        autobalance simply carries on.
+        """
+        pair = getattr(balance, "suggested_pair", None)
+        agree = getattr(balance, "suggested_agree", None)
+        if not pair or not isinstance(agree, (list, tuple)) or len(agree) != 2:
+            return False
+        return all(agree)
+
+    def forget_teens_suggestion(self, balance):
+        """Drop an open !teens suggestion once we have swapped somebody.
+
+        It was worked out for teams that no longer exist. Left in place,
+        balance.py could still execute it at a countdown and move a second
+        pair, or put back the very pair we just moved.
+        """
+        if hasattr(balance, "suggested_pair"):
+            balance.suggested_pair = None
+        if hasattr(balance, "suggested_agree"):
+            balance.suggested_agree = [False, False]
 
     def rating_gap_worth_fixing(self):
         return self.rating_gap_verdict() == "fixable"
@@ -817,10 +866,10 @@ class teamplay(minqlx.Plugin):
         return self.scoreline_verdict()[0]
 
     @minqlx.next_frame
-    def review_balance_next_frame(self):
-        self.review_balance()
+    def review_balance_next_frame(self, teens_swap=False):
+        self.review_balance(teens_swap)
 
-    def review_balance(self):
+    def review_balance(self, teens_swap=False):
         """Say, every round, what is happening about skill balance.
 
         Three outcomes, all of them spoken out loud so nobody has to guess why
@@ -836,11 +885,25 @@ class teamplay(minqlx.Plugin):
 
         Repeats of the same verdict are suppressed: it is reported when it
         changes, not every thirty seconds.
+
+        teens_swap means players agreed to a !teens swap that balance.py is
+        executing at this countdown. That is the round's one swap, so we stand
+        down, and drop our promise: it was made about the teams before that
+        swap. If they are still lopsided after it, the team switch it causes
+        gets them noticed again for the next round.
         """
         if not self.is_actionable():
             return
         balance = self.balance_plugin()
         if not balance:
+            return
+
+        if teens_swap:
+            self.balance_pending = False
+            self.balance_token += 1  # and any ratings lookup still in flight
+            # So that a fresh "unfair teams noticed" after that swap is said
+            # out loud rather than suppressed as a repeat.
+            self.balance_state = None
             return
 
         teams = self.teams()
@@ -943,10 +1006,16 @@ class teamplay(minqlx.Plugin):
 
         self.balance_token += 1
         token = self.balance_token
+        self.balance_roster = self.roster_key(self.teams())
         self.rating_request(balance, lambda _players, _channel: self.apply_rating_switches(token))
 
+    def roster_key(self, teams):
+        """Who is on red and who is on blue, comparable across frames."""
+        return (frozenset(p.steam_id for p in teams["red"]),
+                frozenset(p.steam_id for p in teams["blue"]))
+
     def apply_rating_switches(self, token):
-        """Swap players between teams until the rating gap stops shrinking."""
+        """Make the one swap !teens would suggest, if it is worth making."""
         if token != self.balance_token:
             return  # a newer round already asked for this
         if not self.is_actionable():
@@ -959,7 +1028,7 @@ class teamplay(minqlx.Plugin):
             # attempt at per-round balancing reverted.
             return
 
-        balance = minqlx.Plugin._loaded_plugins.get("balance")
+        balance = self.balance_plugin()
         if not balance:
             return
 
@@ -971,32 +1040,35 @@ class teamplay(minqlx.Plugin):
                 "uneven", "^3Skill balance skipped^7: teams went uneven, will retry.")
             return
 
+        if self.balance_roster is not None and self.roster_key(teams) != self.balance_roster:
+            # The teams changed while the ratings were being fetched, most
+            # likely a !teens swap agreed in the meantime. That was this
+            # countdown's swap; look again next round.
+            self.balance_pending = True
+            return
+
         before = self.rating_text()
-        swapped = []
         try:
             switch = balance.suggest_switch(teams, self.game.type_short)
-            while switch:
-                red_player, blue_player = switch[0]
-                balance.switch(red_player, blue_player)
-                swapped.append((red_player, blue_player))
-                teams["red"].remove(red_player)
-                teams["blue"].remove(blue_player)
-                teams["red"].append(blue_player)
-                teams["blue"].append(red_player)
-                switch = balance.suggest_switch(teams, self.game.type_short)
         except KeyError:
             # A player has no rating cached yet; try again next round.
             self.balance_pending = True
             return
 
-        if not swapped:
+        # One swap, never a chain of them: two players move, as with !teens.
+        # If the teams are still lopsided afterwards, the team switch this
+        # causes gets them noticed again and the next round makes the next one.
+        if not self.swap_worth_making(switch):
             self.say_balance_state("fair", self.with_detail(
                 "^3Teams are fair^7", self.rating_text(), "no balance needed."))
             return
 
-        for red_player, blue_player in swapped:
-            self.msg("^3Swapped^7 {} ^7and {}".format(red_player.clean_name,
-                                                      blue_player.clean_name))
+        red_player, blue_player = switch[0]
+        balance.switch(red_player, blue_player)
+        self.forget_teens_suggestion(balance)
+
+        self.msg("^3Swapped^7 {} ^7and {}".format(red_player.clean_name,
+                                                  blue_player.clean_name))
 
         after = self.rating_text()
         if after:

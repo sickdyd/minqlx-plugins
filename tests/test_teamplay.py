@@ -11,6 +11,7 @@ from mockito.matchers import any as any_matcher, arg_that
 from minqlx import Plugin
 
 from teamplay import teamplay
+from balance import balance as Balance
 
 from time import time
 
@@ -1113,6 +1114,161 @@ class TestTeamplay(unittest.TestCase):
         self.plugin.apply_rating_switches(stale_token)
 
         verify(Plugin, times=0).switch(any_, any_)
+
+    # ---------------------------------------- one swap per round, like !teens
+
+    def rated_roster(self, red_ratings, blue_ratings):
+        """Even teams with the stock suggestion maths behind them."""
+        red = [fake_player(HUMAN + 10 + i, "r{}".format(i), "red") for i in range(len(red_ratings))]
+        blue = [fake_player(HUMAN + 20 + i, "b{}".format(i), "blue") for i in range(len(blue_ratings))]
+        self.setup_roster(red, blue)
+        ratings = {}
+        for player, rating in zip(red + blue, list(red_ratings) + list(blue_ratings)):
+            ratings[player.steam_id] = rating
+        fake = FakeBalance(ratings)
+        self.plugin.balance_plugin = lambda: fake
+        self.plugin.rating_text = lambda: ""
+        return red, blue, fake
+
+    def test_autobalance_swaps_one_pair_even_when_a_second_swap_would_help(self):
+        # Players know the stock !teens: one suggestion, two players move. The
+        # autobalance used to keep swapping until nothing improved, which moved
+        # half the server at once.
+        # The old loop swapped twice here (gains 145, then 40, both over 25).
+        red, blue, fake = self.rated_roster([1780, 2370, 1800, 2070], [1580, 2300, 2450, 910])
+        self.assertIsNotNone(fake.suggest_switch(self.plugin.teams(), "ca"))
+
+        self.plugin.apply_rating_switches(self.plugin.balance_token)
+
+        self.assertEqual(1, len(fake.switched))
+        self.assertEqual(fake.first_suggestion, fake.switched[0])
+
+    def test_autobalance_uses_the_same_minimum_gain_as_teens(self):
+        # The best swap here closes the gap by 20, under the 25 !teens needs
+        # before it suggests anything. The autobalance must agree with it.
+        red, blue, fake = self.rated_roster([1520, 1500], [1500, 1480])
+
+        self.plugin.apply_rating_switches(self.plugin.balance_token)
+
+        self.assertEqual([], fake.switched)
+        assert_plugin_sent_to_console("^3Teams are fair^7: no balance needed.")
+
+    def test_autobalance_swap_cancels_an_open_teens_suggestion(self):
+        # Otherwise balance.py could still execute its own pair on top, moving
+        # a second pair, or putting back the pair we just moved.
+        red, blue, fake = self.rated_roster([2000, 1500], [1000, 1400])
+        fake.suggested_pair = (red[0], blue[0])
+        fake.suggested_agree = [True, False]
+
+        self.plugin.apply_rating_switches(self.plugin.balance_token)
+
+        self.assertEqual(1, len(fake.switched))
+        self.assertIsNone(fake.suggested_pair)
+        self.assertEqual([False, False], fake.suggested_agree)
+
+    def test_an_agreed_teens_swap_is_the_rounds_only_swap(self):
+        # balance.py runs its agreed swap at this countdown. The autobalance
+        # stands down and drops its promise, which was made about the teams as
+        # they were before that swap.
+        red, blue, fake = self.rated_roster([2000, 1500], [1000, 1400])
+        fake.suggested_pair = (red[0], blue[0])
+        fake.suggested_agree = [True, True]
+        applied = []
+        self.plugin.balance_by_rating = lambda: applied.append(True)
+        self.plugin.balance_pending = True
+        token = self.plugin.balance_token
+
+        self.plugin.review_balance(teens_swap=True)
+
+        self.assertEqual([], applied)
+        self.assertGreater(self.plugin.balance_token, token)
+        self.assertFalse(self.plugin.balance_pending)
+        self.assertEqual([], fake.switched)
+
+    def test_teens_agreement_is_read_before_balance_py_resets_it(self):
+        # Both plugins act a frame after the countdown, balance.py first (it is
+        # loaded first), and executing the swap clears its flags. So whether a
+        # swap was agreed has to be read in the countdown hook itself.
+        red, blue, fake = self.rated_roster([2000, 1500], [1000, 1400])
+        fake.suggested_pair = (red[0], blue[0])
+        fake.suggested_agree = [True, True]
+        self.plugin.balance_pending = True
+        seen = []
+        self.plugin.review_balance_next_frame = lambda teens_swap=False: seen.append(teens_swap)
+
+        self.plugin.handle_round_countdown(3)
+
+        self.assertEqual([True], seen)
+
+    def test_a_half_agreed_teens_suggestion_does_not_stop_the_autobalance(self):
+        red, blue, fake = self.rated_roster([2000, 1500], [1000, 1400])
+        fake.suggested_pair = (red[0], blue[0])
+        fake.suggested_agree = [True, False]
+        applied = []
+        self.plugin.balance_by_rating = lambda: applied.append(True)
+        self.plugin.balance_pending = True
+
+        self.plugin.review_balance(teens_swap=False)
+
+        self.assertEqual([True], applied)
+
+    def test_no_swap_if_the_teams_changed_while_the_ratings_were_fetched(self):
+        # A !teens swap can be agreed (and executed at once, mid countdown)
+        # while our ratings lookup is still out. Swapping on the answer would
+        # move a second pair in the same countdown, so we leave it to the next.
+        red, blue, fake = self.rated_roster([2000, 1500], [1000, 1400])
+        self.plugin.rating_request = lambda balance, callback: True
+        self.plugin.balance_by_rating()
+        red[0].team = "blue"
+        blue[0].team = "red"
+        connected_players(*(red + blue))
+
+        self.plugin.apply_rating_switches(self.plugin.balance_token)
+
+        self.assertEqual([], fake.switched)
+        self.assertTrue(self.plugin.balance_pending)
+
+    def test_standing_down_lets_the_next_unfair_notice_be_heard(self):
+        # The stand-down drops the promise; if the teams are still lopsided
+        # after the !teens swap, the new promise has to be announced again.
+        red, blue, fake = self.rated_roster([2000, 1500], [1000, 1400])
+        self.plugin.balance_state = "unfair"
+
+        self.plugin.review_balance(teens_swap=True)
+
+        self.assertIsNone(self.plugin.balance_state)
+
+    def test_threshold_accepts_a_fractional_setting_like_teens_does(self):
+        setup_cvars({"qlx_balanceMinimumSuggestionDiff": "25.5"})
+        self.assertEqual(25.5, self.plugin.suggestion_threshold())
+
+    def test_a_balance_plugin_without_suggestion_state_is_harmless(self):
+        # The flags are balance.py internals; if they ever go away, the
+        # autobalance carries on as if no !teens swap was agreed.
+        self.assertFalse(self.plugin.teens_swap_agreed(object()))
+        self.assertFalse(self.plugin.teens_swap_agreed(None))
+
+
+class FakeBalance:
+    """balance.py's own suggestion maths over a fixed set of ratings."""
+
+    team_average = Balance.team_average
+
+    def __init__(self, ratings):
+        self.ratings = dict((sid, {"ca": {"elo": elo}}) for sid, elo in ratings.items())
+        self.switched = []
+        self.first_suggestion = None
+        self.suggested_pair = None
+        self.suggested_agree = [False, False]
+
+    def suggest_switch(self, teams, gametype):
+        result = Balance.suggest_switch(self, teams, gametype)
+        if result and self.first_suggestion is None:
+            self.first_suggestion = result[0]
+        return result
+
+    def switch(self, red_player, blue_player):
+        self.switched.append((red_player, blue_player))
 
 
 if __name__ == '__main__':
