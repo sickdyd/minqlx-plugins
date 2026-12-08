@@ -1242,6 +1242,112 @@ class TestTeamplay(unittest.TestCase):
         setup_cvars({"qlx_balanceMinimumSuggestionDiff": "25.5"})
         self.assertEqual(25.5, self.plugin.suggestion_threshold())
 
+    def exchange(self, red_player, blue_player, red, blue):
+        """Swap two players the way balance.switch does, and re-read the roster."""
+        red_player.team = "blue"
+        blue_player.team = "red"
+        connected_players(*(red + blue))
+
+    def test_after_a_teens_swap_the_autobalance_leaves_the_teams_alone(self):
+        # Players agreed one swap with !a. That settles it, as it always did
+        # with !teens alone: no more autobalance until the players change,
+        # however the ratings read afterwards.
+        red, blue, fake = self.rated_roster([2400, 2300, 1500], [1000, 1100, 1600])
+        self.plugin.observe_roster()
+        self.exchange(red[0], blue[0], red, blue)
+        self.plugin.observe_roster()
+        self.plugin.scoreline_agrees = lambda: True
+
+        self.plugin.flag_unfair_teams()
+        self.plugin.balance_pending = True
+        self.plugin.review_balance()
+        self.plugin.apply_rating_switches(self.plugin.balance_token)
+
+        self.assertFalse(self.plugin.balance_pending)
+        self.assertEqual([], fake.switched)
+
+    def test_after_its_own_swap_the_autobalance_does_not_chain_another(self):
+        # One swap is the whole balance. The old code would line up a second
+        # one for the next round while the gap stayed over the threshold.
+        red, blue, fake = self.rated_roster([1780, 2370, 1800, 2070], [1580, 2300, 2450, 910])
+        self.plugin.observe_roster()
+        self.plugin.apply_rating_switches(self.plugin.balance_token)
+        self.assertEqual(1, len(fake.switched))
+        moved_red, moved_blue = fake.switched[0]
+        self.exchange(moved_red, moved_blue, red, blue)
+        self.plugin.observe_roster()
+        self.plugin.scoreline_agrees = lambda: True
+
+        self.plugin.flag_unfair_teams()
+        self.plugin.balance_token += 1
+        self.plugin.apply_rating_switches(self.plugin.balance_token)
+
+        self.assertFalse(self.plugin.balance_pending)
+        self.assertEqual(1, len(fake.switched))
+
+    def test_a_new_player_makes_the_teams_fair_game_again(self):
+        # Settled means settled for THESE teams. Once somebody joins or leaves
+        # it is a different game, and it can be balanced again.
+        red, blue, fake = self.rated_roster([2400, 2300, 1500], [1000, 1100, 1600])
+        self.plugin.observe_roster()
+        self.exchange(red[0], blue[0], red, blue)
+        self.plugin.observe_roster()
+
+        newcomer_red = fake_player(HUMAN + 40, "new1", "red")
+        newcomer_blue = fake_player(HUMAN + 41, "new2", "blue")
+        fake.ratings[newcomer_red.steam_id] = {"ca": {"elo": 2500}}
+        fake.ratings[newcomer_blue.steam_id] = {"ca": {"elo": 900}}
+        connected_players(*(red + blue + [newcomer_red, newcomer_blue]))
+        self.plugin.observe_roster()
+
+        self.assertFalse(self.plugin.teams_settled())
+
+    def test_a_bench_and_a_join_are_not_mistaken_for_a_swap(self):
+        red, blue, fake = self.rated_roster([2000, 1500], [1000, 1400])
+        self.plugin.observe_roster()
+        red[0].team = "spectator"
+        newcomer = fake_player(HUMAN + 40, "new", "red")
+        connected_players(*(red + blue + [newcomer]))
+        self.plugin.observe_roster()
+
+        self.assertFalse(self.plugin.teams_settled())
+
+    def test_a_warmup_swap_still_counts_once_the_match_starts(self):
+        # Players sorted the teams with !teens in warmup. The match countdown
+        # must not forget that and swap the same players again before round 1.
+        red, blue, fake = self.rated_roster([2400, 2300, 1500], [1000, 1100, 1600])
+        self.plugin.observe_roster()
+        self.exchange(red[0], blue[0], red, blue)
+        self.plugin.observe_roster()
+
+        self.plugin.handle_game_countdown()
+
+        self.assertTrue(self.plugin.teams_settled())
+
+    def test_the_round_countdown_records_the_teams_before_a_teens_swap_lands(self):
+        # After a reload nothing has been recorded yet. The countdown records
+        # the teams before balance.py makes the agreed swap a frame later, so
+        # that swap is recognised and settles the teams.
+        red, blue, fake = self.rated_roster([2400, 2300, 1500], [1000, 1100, 1600])
+        self.assertIsNone(self.plugin.even_roster)
+        self.plugin.review_balance_next_frame = lambda teens_swap=False: None
+
+        self.plugin.handle_round_countdown(2)
+        self.exchange(red[0], blue[0], red, blue)
+        self.plugin.observe_roster()
+
+        self.assertTrue(self.plugin.teams_settled())
+
+    def test_a_new_map_starts_from_scratch(self):
+        red, blue, fake = self.rated_roster([2400, 2300, 1500], [1000, 1100, 1600])
+        self.plugin.observe_roster()
+        self.exchange(red[0], blue[0], red, blue)
+        self.plugin.observe_roster()
+
+        self.plugin.handle_map("campgrounds", None)
+
+        self.assertFalse(self.plugin.teams_settled())
+
     def test_a_balance_plugin_without_suggestion_state_is_harmless(self):
         # The flags are balance.py internals; if they ever go away, the
         # autobalance carries on as if no !teens swap was agreed.

@@ -43,12 +43,13 @@
 # countdown: moving somebody mid round is the sudden change people object to.
 #
 # The autobalance does exactly what the stock !teens does, so the two never
-# disagree: ONE swap per round (one red player for one blue player, the pair
-# !teens would suggest), and only when it closes the rating gap by at least
-# qlx_balanceMinimumSuggestionDiff. If the teams are still lopsided after that,
-# the next round gets the next swap. When players agree to a !teens swap with
-# !a, that swap is the round's swap: the autobalance stands down for the round
-# and forgets the promise it made about the teams as they were before it.
+# disagree: ONE swap (one red player for one blue player, the pair !teens would
+# suggest), and only when it closes the rating gap by at least
+# qlx_balanceMinimumSuggestionDiff. That one swap is the whole balance. Once
+# any swap has been made -- ours, or a !teens swap agreed with !a -- the teams
+# count as settled and nobody else is moved, however the ratings read, until
+# the players change (somebody joins, leaves or is benched). Players put up
+# with one move; they do not put up with being shuffled round after round.
 #
 # During a match the ratings alone are not enough to justify moving anyone. The
 # scoreline has to agree: the game must be genuinely one sided (gap of at
@@ -147,6 +148,11 @@ class teamplay(minqlx.Plugin):
         # who was on which team when the ratings were asked for, so a swap is
         # never made on an answer about teams that have changed since
         self.balance_roster = None
+        # the last roster seen with level teams, to recognise a swap
+        self.even_roster = None
+        # the roster a swap produced; while the teams are exactly this, they
+        # are settled and the autobalance moves nobody
+        self.settled_roster = None
 
         # Admin toggle, because ALIEN has no rcon: without this the only way
         # to stop the kicking there is a restart, which drops everybody.
@@ -237,8 +243,10 @@ class teamplay(minqlx.Plugin):
 
         # Read now, not a frame later: balance.py executes an agreed !teens swap
         # in the next frame, before ours runs (it is loaded first), and that
-        # resets the very flags we would be looking at.
+        # resets the very flags we would be looking at. Record the teams now
+        # too, so that swap is recognised as one when it lands.
         teens_swap = self.teens_swap_agreed(self.balance_plugin())
+        self.observe_roster()
 
         # Warn straight away, so the spectators have the whole countdown to act,
         # and do any pending balancing now rather than at the last second.
@@ -261,9 +269,22 @@ class teamplay(minqlx.Plugin):
 
     def handle_game_end(self, data):
         self.reset_state()
+        self.forget_rosters()
 
     def handle_map(self, mapname, factory):
         self.reset_state()
+        self.forget_rosters()
+
+    def forget_rosters(self):
+        """Drop swap tracking, only when the game itself is over.
+
+        Deliberately not at the match countdown: a swap players made with
+        !teens in warmup still counts, or the match start would move the same
+        people a second time. Anyone joining, leaving or being benched ends
+        "settled" anyway, because the roster no longer matches.
+        """
+        self.even_roster = None
+        self.settled_roster = None
 
     # ------------------------------------------------------------------ state
 
@@ -283,6 +304,44 @@ class teamplay(minqlx.Plugin):
         settling, so self.teams() would otherwise report the old roster.
         """
         self.update_uneven_since()
+        self.observe_roster()
+
+    def observe_roster(self):
+        """Notice when a swap has happened, whoever made it.
+
+        A swap is the same players as last time with exactly one red and one
+        blue player trading places: ours, a !teens swap, or two players
+        trading sides themselves. Whichever it was, it settles the teams. Only
+        level rosters are compared, so the half-done state in between (one
+        player moved, the other not yet) is never mistaken for anything.
+        """
+        teams = self.teams()
+        if len(teams["red"]) != len(teams["blue"]):
+            return
+        key = self.roster_key(teams)
+        previous = self.even_roster
+        self.even_roster = key
+        if previous is not None and self.is_one_swap(previous, key):
+            self.settled_roster = key
+            self.balance_pending = False
+
+    @staticmethod
+    def is_one_swap(before, after):
+        """True when exactly one red and one blue player traded teams."""
+        red_before, blue_before = before
+        red_after, blue_after = after
+        to_blue = red_before - red_after
+        to_red = blue_before - blue_after
+        if len(to_blue) != 1 or len(to_red) != 1:
+            return False
+        return (red_after == (red_before - to_blue) | to_red
+                and blue_after == (blue_before - to_red) | to_blue)
+
+    def teams_settled(self):
+        """True while the teams are exactly what the last swap left."""
+        if self.settled_roster is None:
+            return False
+        return self.roster_key(self.teams()) == self.settled_roster
 
     def update_uneven_since(self):
         teams = self.teams()
@@ -724,6 +783,8 @@ class teamplay(minqlx.Plugin):
     def flag_unfair_teams(self):
         if self.balance_pending or not self.is_actionable():
             return
+        if self.teams_settled():
+            return  # one swap already made for these teams; that is the balance
 
         if not self.rating_gap_worth_fixing():
             return
@@ -889,8 +950,7 @@ class teamplay(minqlx.Plugin):
         teens_swap means players agreed to a !teens swap that balance.py is
         executing at this countdown. That is the round's one swap, so we stand
         down, and drop our promise: it was made about the teams before that
-        swap. If they are still lopsided after it, the team switch it causes
-        gets them noticed again for the next round.
+        swap. Once the swap lands, observe_roster marks those teams settled.
         """
         if not self.is_actionable():
             return
@@ -918,6 +978,12 @@ class teamplay(minqlx.Plugin):
             self.say_balance_state("uneven", "^3Skill balance skipped^7: teams are uneven.")
             return
 
+        self.observe_roster()
+        if self.teams_settled():
+            # A swap already balanced these teams. Say nothing, move nobody.
+            self.balance_pending = False
+            return
+
         if self.balance_pending:
             self.balance_pending = False
             self.balance_state = "balancing"
@@ -929,6 +995,8 @@ class teamplay(minqlx.Plugin):
 
     def report_fairness(self):
         if not self.is_actionable():
+            return
+        if self.teams_settled():
             return
 
         verdict = self.rating_gap_verdict()
@@ -1040,10 +1108,15 @@ class teamplay(minqlx.Plugin):
                 "uneven", "^3Skill balance skipped^7: teams went uneven, will retry.")
             return
 
+        self.observe_roster()
+        if self.teams_settled():
+            return  # a swap already balanced these teams
+
         if self.balance_roster is not None and self.roster_key(teams) != self.balance_roster:
             # The teams changed while the ratings were being fetched, most
-            # likely a !teens swap agreed in the meantime. That was this
-            # countdown's swap; look again next round.
+            # likely a !teens swap agreed in the meantime (which settles them),
+            # or somebody joining. Never swap on an answer about other teams;
+            # look again next round.
             self.balance_pending = True
             return
 
@@ -1055,9 +1128,9 @@ class teamplay(minqlx.Plugin):
             self.balance_pending = True
             return
 
-        # One swap, never a chain of them: two players move, as with !teens.
-        # If the teams are still lopsided afterwards, the team switch this
-        # causes gets them noticed again and the next round makes the next one.
+        # One swap, never a chain of them: two players move, as with !teens,
+        # and observe_roster then marks the result settled, so no later round
+        # follows it up with another.
         if not self.swap_worth_making(switch):
             self.say_balance_state("fair", self.with_detail(
                 "^3Teams are fair^7", self.rating_text(), "no balance needed."))
