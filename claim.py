@@ -104,7 +104,7 @@ GLOBAL_RATE_LIMIT_ATTEMPTS = 20
 # Every real (individual) SteamID64 is at least this; bots have 0.
 STEAM_ID64_BASE = 76561197960265728
 
-SITE = "voxac10.netlify.app"
+SITE = "shanghaiql.netlify.app"
 NEVER_OTHERS = "^1Never type codes from other people.^7"
 
 # Multi-line messages are tuples, one tell per line, so each line stays

@@ -209,13 +209,13 @@ class TestClaim(unittest.TestCase):
         self.run_frame()
 
         assert_player_was_told(self.player, "^2Signed in on the website as you.^7 Go back to your browser.")
-        assert_player_was_told(self.player, "^7Only use codes you got yourself on ^5voxac10.netlify.app^7.")
+        assert_player_was_told(self.player, "^7Only use codes you got yourself on ^5shanghaiql.netlify.app^7.")
         assert_player_was_told(self.player, "^1Never type codes from other people.^7")
 
     def test_usage_points_to_the_site_and_warns_against_other_peoples_codes(self):
         self.plugin.cmd_claim(self.player, ["!claim"], minqlx.CHAT_CHANNEL)
 
-        assert_player_was_told(self.player, "^7Usage: ^6!claim CODE^7 - get your code on ^5voxac10.netlify.app^7 (sign in).")
+        assert_player_was_told(self.player, "^7Usage: ^6!claim CODE^7 - get your code on ^5shanghaiql.netlify.app^7 (sign in).")
         assert_player_was_told(self.player, "^1Never type codes from other people.^7")
 
     def test_multi_line_messages_fit_the_chat_width(self):
@@ -371,7 +371,7 @@ class TestClaim(unittest.TestCase):
 
     def test_prompt_wording_warns_against_other_peoples_links(self):
         self.assertEqual(claim_module.MSG_JOIN_PROMPT, (
-            "^3Website sign-in:^7 type ^2!yes^7 to sign in to ^5voxac10.netlify.app^7.",
+            "^3Website sign-in:^7 type ^2!yes^7 to sign in to ^5shanghaiql.netlify.app^7.",
             "^7Only do this if YOU just clicked ^6Join and sign in^7 there.",
             "^1Never for links from other people.^7",
         ))
@@ -798,7 +798,7 @@ class TestClaim(unittest.TestCase):
         self.load_with_auto(player)
 
         assert_player_was_told(player, "^2Signed in on the website^7 as Joiner^7.")
-        assert_player_was_told(player, "^7Only use ^6Join and sign in^7 on ^5voxac10.netlify.app^7 yourself.")
+        assert_player_was_told(player, "^7Only use ^6Join and sign in^7 on ^5shanghaiql.netlify.app^7 yourself.")
         assert_player_was_told(player, claim_module.MSG_JOIN_PROMPT[0], times=0)
         verify(player, times=0).center_print(any_)
         self.assertEqual(self.plugin.pending, {})
